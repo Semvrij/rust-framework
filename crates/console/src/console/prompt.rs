@@ -7,6 +7,7 @@ use std::sync::Arc;
 use futures_util::future::BoxFuture;
 
 use super::Console;
+#[cfg(feature = "prompts")]
 use crate::context::Internals;
 
 mod menu;
@@ -106,10 +107,25 @@ impl<S: AsRef<str> + Send + Sync + 'static, const N: usize> Suggest for [S; N] {
     }
 }
 
+/// The values that match `input` fuzzily, as the terminal's autocomplete shows them.
+#[cfg(feature = "prompts")]
 fn matching(values: &[impl AsRef<str>], input: &str) -> Vec<String> {
     let values: Vec<String> = values.iter().map(|value| value.as_ref().to_owned()).collect();
 
     cliclack::Suggest::suggest(&values, input)
+}
+
+/// The values that contain `input`, ignoring case. Without the `prompts` feature no terminal shows
+/// suggestions.
+#[cfg(not(feature = "prompts"))]
+fn matching(values: &[impl AsRef<str>], input: &str) -> Vec<String> {
+    let input = input.to_lowercase();
+
+    values
+        .iter()
+        .map(|value| value.as_ref().to_owned())
+        .filter(|value| value.to_lowercase().contains(&input))
+        .collect()
 }
 
 impl<F: Fn(&str) -> Vec<String> + Send + Sync + 'static> Suggest for F {
@@ -364,6 +380,7 @@ impl<'a> IntoFuture for Prompt<'a, bool> {
 trait Input<T>: Send {
     fn kind(&self) -> ExpectedKind;
     fn decode(&self, question: &str, answer: Answer) -> Result<T, PromptError>;
+    #[cfg(feature = "prompts")]
     fn interact(&self, question: &str, default: Option<&T>, validation: &Validation<T>) -> Result<T, PromptError>;
 
     /// Decode a test's scripted answer. A search overrides this to run its query first.
@@ -375,6 +392,7 @@ trait Input<T>: Send {
         Box::pin(async move { answer })
     }
 
+    #[cfg(feature = "prompts")]
     fn validates_inline(&self) -> bool {
         false
     }
@@ -503,6 +521,14 @@ async fn answer<T: Send + 'static, I: Input<T> + 'static>(
     input.configuration(question)?;
     input.validate(question, default.as_ref())?;
 
+    #[cfg(feature = "prompts")]
+    if console.script.is_none() && console.is_interactive() {
+        console.space_after_prompt()?;
+        let answer = ask_terminal(question.to_owned(), input, default, validation).await;
+        console.answered = answer.is_ok();
+        return answer;
+    }
+
     let answer = if console.no_interaction {
         default
     } else if let Some(script) = &mut console.script {
@@ -510,11 +536,6 @@ async fn answer<T: Send + 'static, I: Input<T> + 'static>(
             .resolve(question, next_expected(&mut script.expected, question, kind)?)
             .await?;
         Some(input.or_default(answer, default.as_ref()))
-    } else if console.is_interactive() {
-        console.space_after_prompt()?;
-        let answer = ask_terminal(question.to_owned(), input, default, validation).await;
-        console.answered = answer.is_ok();
-        return answer;
     } else {
         default
     }
@@ -532,6 +553,7 @@ async fn answer<T: Send + 'static, I: Input<T> + 'static>(
     Ok(answer)
 }
 
+#[cfg(feature = "prompts")]
 async fn ask_terminal<T: Send + 'static, I: Input<T> + 'static>(
     question: String,
     input: I,
@@ -554,6 +576,7 @@ async fn ask_terminal<T: Send + 'static, I: Input<T> + 'static>(
     .map_err(|error| io::Error::other(format!("prompt worker failed: {error}")))?
 }
 
+#[cfg(feature = "prompts")]
 fn interact<T, I: Input<T>>(
     question: &str,
     input: &I,
@@ -583,6 +606,7 @@ fn interact<T, I: Input<T>>(
     }
 }
 
+#[cfg(feature = "prompts")]
 /// A terminal prompt's answer, where `Interrupted` means the user pressed Ctrl+C or Escape.
 fn read<T>(answer: io::Result<T>) -> Result<T, PromptError> {
     answer.map_err(|error| {
@@ -594,8 +618,10 @@ fn read<T>(answer: io::Result<T>) -> Result<T, PromptError> {
     })
 }
 
+#[cfg(feature = "prompts")]
 struct PromptCursor(console::Term);
 
+#[cfg(feature = "prompts")]
 impl Drop for PromptCursor {
     fn drop(&mut self) {
         let _ = self.0.show_cursor();
@@ -609,6 +635,7 @@ struct Text {
     suggestions: Option<Arc<dyn Suggest>>,
 }
 
+#[cfg(feature = "prompts")]
 fn text_validator(
     default: Option<&String>,
     validation: &Validation<String>,
@@ -643,6 +670,7 @@ impl Input<String> for Text {
         ExpectedKind::Text
     }
 
+    #[cfg(feature = "prompts")]
     fn validates_inline(&self) -> bool {
         true
     }
@@ -673,6 +701,7 @@ impl Input<String> for Text {
         text_or_default(answer, default)
     }
 
+    #[cfg(feature = "prompts")]
     fn interact(
         &self,
         question: &str,
@@ -711,6 +740,7 @@ impl Input<String> for Password {
         ExpectedKind::Password
     }
 
+    #[cfg(feature = "prompts")]
     fn validates_inline(&self) -> bool {
         true
     }
@@ -730,6 +760,7 @@ impl Input<String> for Password {
         text_or_default(answer, default)
     }
 
+    #[cfg(feature = "prompts")]
     fn interact(
         &self,
         question: &str,
@@ -765,6 +796,7 @@ impl Input<bool> for Confirmation {
         !value
     }
 
+    #[cfg(feature = "prompts")]
     fn interact(
         &self,
         question: &str,

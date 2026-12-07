@@ -1,15 +1,23 @@
 use std::fmt;
 use std::future::IntoFuture;
+#[cfg(feature = "prompts")]
 use std::io::{self, Write};
 use std::sync::Arc;
 
+#[cfg(feature = "prompts")]
 use cliclack::{StringCursor, Theme, ThemeState};
+#[cfg(feature = "prompts")]
 use console::{Key, Term};
 use futures_util::future::BoxFuture;
 
-use super::menu::{Menu, menu_height};
-use super::{Answer, ExpectedKind, Input, PromptError, PromptState, Validation};
+#[cfg(feature = "prompts")]
+use super::menu::menu_height;
+use super::menu::Menu;
+#[cfg(feature = "prompts")]
+use super::Validation;
+use super::{Answer, ExpectedKind, Input, PromptError, PromptState};
 use crate::console::Console;
+#[cfg(feature = "prompts")]
 use crate::console::theme::ConsoleTheme;
 use crate::error::{Error, Result};
 
@@ -121,6 +129,7 @@ impl<T: Clone + Eq + Send + 'static> Input<T> for Search<T> {
         ExpectedKind::Search
     }
 
+    #[cfg(feature = "prompts")]
     fn validates_inline(&self) -> bool {
         true
     }
@@ -152,6 +161,7 @@ impl<T: Clone + Eq + Send + 'static> Input<T> for Search<T> {
         })
     }
 
+    #[cfg(feature = "prompts")]
     fn interact(
         &self,
         question: &str,
@@ -224,6 +234,7 @@ impl<T: Clone + Eq + Send + 'static> Input<T> for Search<T> {
     }
 }
 
+#[cfg(feature = "prompts")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Action {
     Cancel,
@@ -243,6 +254,7 @@ enum Action {
     Ignore,
 }
 
+#[cfg(feature = "prompts")]
 /// Read one key and translate it into a prompt action, draining any trailing CSI bytes
 /// that `console` leaves buffered on multi-byte sequences such as `Ctrl+Left` or `F5`.
 fn next_action(read: &mut impl FnMut() -> io::Result<Key>) -> io::Result<Action> {
@@ -266,6 +278,7 @@ fn next_action(read: &mut impl FnMut() -> io::Result<Key>) -> io::Result<Action>
     }
 }
 
+#[cfg(feature = "prompts")]
 fn unknown_escape(chars: &[char], read: &mut impl FnMut() -> io::Result<Key>) -> io::Result<Action> {
     match chars {
         ['\x7f'] => Ok(Action::DeleteWordLeft),
@@ -298,6 +311,7 @@ fn unknown_escape(chars: &[char], read: &mut impl FnMut() -> io::Result<Key>) ->
     }
 }
 
+#[cfg(feature = "prompts")]
 /// The search input and the visible part of its results.
 struct List<T> {
     input: StringCursor,
@@ -307,6 +321,7 @@ struct List<T> {
     height: usize,
 }
 
+#[cfg(feature = "prompts")]
 impl<T> List<T> {
     fn selected_value(&self) -> Option<&T> {
         self.results.get(self.selected).map(|choice| &choice.value)
@@ -365,6 +380,7 @@ impl<T> List<T> {
     }
 }
 
+#[cfg(feature = "prompts")]
 fn wrapped_rows(frame: &str, width: usize) -> usize {
     let width = width.max(1);
     frame
@@ -373,6 +389,7 @@ fn wrapped_rows(frame: &str, width: usize) -> usize {
         .sum()
 }
 
+#[cfg(feature = "prompts")]
 /// Replace the previous frame with the next one, counting the rows that long lines wrap onto.
 fn redraw(term: &mut Term, previous: &str, frame: &str) -> io::Result<()> {
     if previous == frame {
@@ -383,7 +400,7 @@ fn redraw(term: &mut Term, previous: &str, frame: &str) -> io::Result<()> {
     term.flush()
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "prompts"))]
 mod tests {
     use std::collections::VecDeque;
 
