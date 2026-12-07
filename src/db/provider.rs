@@ -14,6 +14,7 @@ impl ServiceProvider for DatabaseServiceProvider {
             &app.config().database,
             &app.config().app.base_path,
         ));
+        #[cfg(feature = "factories")]
         app.part(crate::model::Factories::default());
     }
 

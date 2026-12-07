@@ -7,6 +7,7 @@ mod column;
 mod create;
 pub(crate) mod embed;
 mod factory;
+#[cfg(feature = "factories")]
 mod faker;
 mod join_row;
 #[doc(hidden)]
@@ -44,11 +45,15 @@ pub use self::create::{CreateMany, IntoCreate, IntoParent, IntoRow, Replica};
 pub use self::embed::{
     __Embed, __Embedded, __concat_fields, __prefixed_bytes, __prefixed_len, __prefixed_names, ColumnsOf, Embed,
 };
+#[cfg(feature = "factories")]
 #[doc(hidden)]
-pub use self::factory::Factories;
+pub use self::factory::{__for_morph, Factories, MorphShared, ParentQuery, Shared};
 #[doc(hidden)]
-pub use self::factory::{__for_morph, Children, MorphShared, ParentQuery, Scope, Shared};
-pub use self::factory::{ChildrenQuery, Factory, ForMorph, ForParent, IntoChildren, IntoModels, Many};
+pub use self::factory::{Children, Scope};
+pub use self::factory::{ChildrenQuery, IntoChildren, IntoModels};
+#[cfg(feature = "factories")]
+pub use self::factory::{Factory, ForMorph, ForParent, Many};
+#[cfg(feature = "factories")]
 pub use self::faker::{FakeInteger, Faker, Unique};
 pub use self::join_row::{IntoJoinValue, JoinRow, JoinValues, Joined, JoinedQuery};
 #[doc(hidden)]
