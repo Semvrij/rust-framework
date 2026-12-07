@@ -2,9 +2,11 @@ use std::any::{Any, type_name};
 use std::fmt;
 use std::future::IntoFuture;
 
+#[cfg(feature = "prompts")]
+use super::{Validation, read};
 use futures_util::future::BoxFuture;
 
-use super::{Answer, ExpectedKind, Input, PromptError, PromptState, Validation, read};
+use super::{Answer, ExpectedKind, Input, PromptError, PromptState};
 use crate::console::Console;
 
 /// A menu option for [`Console::choice`](super::Console::choice),
@@ -32,6 +34,10 @@ use crate::console::Console;
 #[derive(Clone, Debug)]
 pub struct Choice<T = String> {
     pub(super) value: T,
+    #[cfg_attr(
+        not(feature = "prompts"),
+        expect(dead_code, reason = "only a terminal shows the label")
+    )]
     pub(super) label: String,
     pub(super) hint: String,
 }
@@ -425,6 +431,7 @@ impl<T: Clone + Eq + Send + 'static> Input<T> for Single<T> {
         self.is_blank.is_some_and(|is_blank| is_blank(value))
     }
 
+    #[cfg(feature = "prompts")]
     fn interact(&self, question: &str, default: Option<&T>, _validation: &Validation<T>) -> Result<T, PromptError> {
         let mut prompt = cliclack::select(question).max_rows(menu_height());
         if self.menu.searchable {
@@ -489,6 +496,7 @@ impl<T: Clone + Eq + Send + 'static> Input<Vec<T>> for Multiple<T> {
         value.is_empty()
     }
 
+    #[cfg(feature = "prompts")]
     fn interact(
         &self,
         question: &str,
@@ -511,6 +519,7 @@ impl<T: Clone + Eq + Send + 'static> Input<Vec<T>> for Multiple<T> {
     }
 }
 
+#[cfg(feature = "prompts")]
 pub(super) fn menu_height() -> usize {
     usize::from(console::Term::stderr().size().0.saturating_sub(4).max(1))
 }
