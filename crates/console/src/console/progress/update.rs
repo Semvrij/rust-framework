@@ -1,8 +1,11 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+#[cfg(feature = "prompts")]
 use cliclack::Theme;
 
+use super::display::ProgressBar;
+#[cfg(feature = "prompts")]
 use crate::console::theme::{self, ConsoleTheme, template_literal};
 
 /// A handle for changing the label and hint of the bar that
@@ -29,7 +32,7 @@ pub struct ProgressUpdate {
 }
 
 struct State {
-    display: Option<cliclack::ProgressBar>,
+    display: Option<ProgressBar>,
     length: Option<u64>,
     position: AtomicU64,
     presentation: Mutex<Presentation>,
@@ -42,7 +45,7 @@ struct Presentation {
 }
 
 impl ProgressUpdate {
-    pub(super) fn new(display: Option<cliclack::ProgressBar>, length: Option<u64>, message: String) -> Self {
+    pub(super) fn new(display: Option<ProgressBar>, length: Option<u64>, message: String) -> Self {
         Self {
             state: Arc::new(State {
                 display,
@@ -106,6 +109,7 @@ impl ProgressUpdate {
             presentation.hint = hint;
         }
 
+        #[cfg(feature = "prompts")]
         if let Some(display) = &self.state.display {
             display
                 .clone()
@@ -114,6 +118,7 @@ impl ProgressUpdate {
         }
     }
 
+    #[cfg(feature = "prompts")]
     fn template(&self, hint: &str) -> String {
         let mut template = match self.state.length {
             Some(_) => ConsoleTheme.default_progress_template(),
@@ -155,7 +160,7 @@ impl ProgressUpdate {
         std::mem::replace(&mut self.presentation().active, false)
     }
 
-    pub(super) fn display(&self) -> Option<&cliclack::ProgressBar> {
+    pub(super) fn display(&self) -> Option<&ProgressBar> {
         self.state.display.as_ref()
     }
 }
