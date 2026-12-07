@@ -298,7 +298,7 @@ impl Application {
         &self.shared.clock
     }
 
-    #[cfg(feature = "database")]
+    #[cfg(all(feature = "database", feature = "factories"))]
     pub(crate) fn seed_faker_default(&self, name: &str) {
         self.shared.part::<crate::model::Factories>().seed_faker_default(name);
     }

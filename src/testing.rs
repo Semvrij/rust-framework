@@ -82,9 +82,9 @@ pub fn __run<F: Future>(future: F) -> F::Output {
 /// Seed the test application's factory faker from the test's name unless already seeded.
 #[doc(hidden)]
 pub fn __seed_test(app: &Application, name: &str) {
-    #[cfg(feature = "database")]
+    #[cfg(all(feature = "database", feature = "factories"))]
     app.seed_faker_default(name);
-    #[cfg(not(feature = "database"))]
+    #[cfg(not(all(feature = "database", feature = "factories")))]
     let _ = (app, name);
 }
 
