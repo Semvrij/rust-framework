@@ -2432,7 +2432,6 @@ dependencies = [
  "comfy-table",
  "console",
  "cookie",
- "fake",
  "futures-util",
  "getrandom 0.4.3",
  "hex",

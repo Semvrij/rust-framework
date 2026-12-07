@@ -317,6 +317,7 @@ impl<M: Model> CreateBuilder<M> {
     }
 
     /// Runs `created` with the new model once it holds the related models that the create wrote.
+    #[cfg(feature = "factories")]
     pub(super) fn created(
         mut self,
         created: impl FnOnce(&M) -> BoxFuture<'static, Result<()>> + Send + 'static,
