@@ -40,7 +40,7 @@ Create a library crate with `cargo new --lib`, then add `laravel-rust` with defa
 cargo add laravel-rust --no-default-features
 ```
 
-Because Cargo unifies enabled features across the dependency graph, keeping default features enabled in a package would force Inertia and MiniJinja onto every application that installs it. Enable `inertia` only if your package uses `laravel::inertia`, `minijinja` only if it calls the MiniJinja engine directly, and `database` if it ships [migrations](#migrations):
+Because Cargo unifies enabled features across the dependency graph, keeping default features enabled in a package would force Inertia, MiniJinja, and the terminal prompts onto every application that installs it. Enable `inertia` only if your package uses `laravel::inertia`, `minijinja` only if it calls the MiniJinja engine directly, and `database` if it ships [migrations](#migrations):
 
 ```toml
 # Cargo.toml
