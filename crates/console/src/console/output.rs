@@ -165,6 +165,7 @@ pub trait ConsoleInternals: Sized {
 
 impl ConsoleInternals for Console {
     fn terminal() -> Self {
+        #[cfg(feature = "prompts")]
         super::theme::install();
         Self::new(Output::Terminal)
     }
@@ -548,7 +549,7 @@ impl Console {
 
     /// Whether progress animates on stderr, rather than writing plain start and finish lines.
     pub(super) fn animates_progress(&self) -> bool {
-        !self.is_quiet() && !self.no_interaction && self.stderr_colors() != Colors::Plain
+        cfg!(feature = "prompts") && !self.is_quiet() && !self.no_interaction && self.stderr_colors() != Colors::Plain
     }
 
     pub(super) fn write_status(&mut self, message: &str) -> io::Result<()> {
