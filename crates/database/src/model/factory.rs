@@ -4,30 +4,44 @@
 
 use std::any::{Any, TypeId};
 use std::cell::RefCell;
+#[cfg(feature = "factories")]
 use std::collections::HashMap;
 use std::fmt;
+#[cfg(feature = "factories")]
 use std::panic::Location;
+#[cfg(feature = "factories")]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use futures_util::future::BoxFuture;
+#[cfg(feature = "factories")]
 use tokio::sync::OnceCell;
 
-use super::create::{CreateBuilder, CreateMany, IntoParent, Parent};
+use super::create::CreateBuilder;
+#[cfg(feature = "factories")]
+use super::create::{CreateMany, IntoParent, Parent};
+#[cfg(feature = "factories")]
 use super::faker::{Faker, FakerState};
 use super::join_row::{JoinItem, JoinRow, JoinValues};
+#[cfg(feature = "factories")]
 use super::morph::{Morph, MorphField, MorphParent, MorphQuery, Variant};
+#[cfg(feature = "factories")]
 use super::query::table_of;
 use super::relation::{Relation, RelationQuery};
+#[cfg(feature = "factories")]
 use super::write::runs;
-use super::{__BelongsTo, __Has, __HasMany, ManyToMany, Model};
+#[cfg(feature = "factories")]
+use super::{__BelongsTo, __Has, __HasMany};
+use super::{ManyToMany, Model};
 use crate::Result;
+#[cfg(feature = "factories")]
 use crate::context::{Context, Internals};
 use crate::db::{Builder, Values};
 use crate::hash::PasswordHash;
 
 /// The message that tells the reader how to fix a factory's `insert` of rows that would create
 /// related models.
+#[cfg(feature = "factories")]
 const PARENTS_THAT_EXIST: &str =
     "give the factory parents that exist with `for_` or `recycle`, and create children with `create`";
 
@@ -36,11 +50,13 @@ const PARENTS_THAT_EXIST: &str =
 /// It holds the faker's random generator and unique-value history, and the hashes of the
 /// passwords that definitions set.
 #[derive(Debug, Default)]
+#[cfg(feature = "factories")]
 pub struct Factories {
     pub(crate) faker: Arc<FakerState>,
     passwords: Mutex<HashMap<String, Arc<OnceCell<PasswordHash>>>>,
 }
 
+#[cfg(feature = "factories")]
 impl Factories {
     /// Seeds the faker from `name` (FNV-1a 64-bit) unless an explicit seed was already set.
     pub fn seed_faker_default(&self, name: &str) {
@@ -57,8 +73,10 @@ impl Factories {
 ///
 /// A step is a state, a sequence, a parent, or children. It receives the row's position among the
 /// rows of one `create`.
+#[cfg(feature = "factories")]
 type Step<M> = Arc<dyn Fn(CreateBuilder<M>, &mut Faker, &Scope, usize) -> CreateBuilder<M> + Send + Sync>;
 
+#[cfg(feature = "factories")]
 type Callback<M> = Arc<dyn Fn(M) -> BoxFuture<'static, Result<()>> + Send + Sync>;
 
 /// The rows of model `M` that a factory makes, before any of them are created.
@@ -67,6 +85,7 @@ type Callback<M> = Arc<dyn Fn(M) -> BoxFuture<'static, Result<()>> + Send + Sync
 /// the factory's own states. The [`factory`](macro@super::factory) attribute describes how to
 /// define one.
 #[must_use = "a factory does nothing until it creates its rows"]
+#[cfg(feature = "factories")]
 pub struct Factory<M: Model> {
     definition: fn(&mut Faker) -> CreateBuilder<M>,
     steps: Vec<Step<M>>,
@@ -74,6 +93,7 @@ pub struct Factory<M: Model> {
     recycled: Recycled,
 }
 
+#[cfg(feature = "factories")]
 impl<M: Model> Factory<M> {
     #[doc(hidden)]
     pub fn __new(definition: fn(&mut Faker) -> CreateBuilder<M>) -> Self {
@@ -240,6 +260,7 @@ impl<M: Model> Factory<M> {
     }
 }
 
+#[cfg(feature = "factories")]
 impl<M: Model> Clone for Factory<M> {
     fn clone(&self) -> Self {
         Self {
@@ -251,6 +272,7 @@ impl<M: Model> Clone for Factory<M> {
     }
 }
 
+#[cfg(feature = "factories")]
 impl<M: Model> fmt::Debug for Factory<M> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -262,6 +284,7 @@ impl<M: Model> fmt::Debug for Factory<M> {
     }
 }
 
+#[cfg(feature = "factories")]
 impl<M: Model> IntoParent<M> for Factory<M> {
     fn __parent(self) -> Parent<M> {
         Factory::__parent(self)
@@ -273,11 +296,13 @@ impl<M: Model> IntoParent<M> for Factory<M> {
 /// It has the factory's generic methods and [`sequence`](Self::sequence), but not the states of
 /// the application's factory. Call those states before `count`.
 #[must_use = "a factory does nothing until it creates its rows"]
+#[cfg(feature = "factories")]
 pub struct Many<M: Model> {
     factory: Factory<M>,
     count: usize,
 }
 
+#[cfg(feature = "factories")]
 impl<M: Model> Many<M> {
     /// Changes each row's create, like [`Factory::state`].
     pub fn state(self, state: impl Fn(M::Create, &mut Faker) -> M::Create + Send + Sync + 'static) -> Self {
@@ -411,8 +436,10 @@ impl<M: Model> Many<M> {
 
 /// The most values that one insert binds. SQLite allows 32,766, and PostgreSQL and MySQL allow
 /// 65,535.
+#[cfg(feature = "factories")]
 const PARAMETERS: usize = 30_000;
 
+#[cfg(feature = "factories")]
 impl<M: Model> Clone for Many<M> {
     fn clone(&self) -> Self {
         Self {
@@ -422,6 +449,7 @@ impl<M: Model> Clone for Many<M> {
     }
 }
 
+#[cfg(feature = "factories")]
 impl<M: Model> fmt::Debug for Many<M> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -438,10 +466,12 @@ impl<M: Model> fmt::Debug for Many<M> {
 #[derive(Clone, Default)]
 #[doc(hidden)]
 pub struct Scope {
+    #[cfg(feature = "factories")]
     recycled: Recycled,
     /// The models that the create's `recycle` added after its factory built it. Every factory of
     /// the create shares them.
     late: Arc<Mutex<Recycled>>,
+    #[cfg(feature = "factories")]
     shared: Arc<Mutex<HashMap<u64, Box<dyn Any + Send>>>>,
 }
 
@@ -457,6 +487,7 @@ impl Scope {
         Building::current().unwrap_or_default()
     }
 
+    #[cfg(feature = "factories")]
     fn recycling(&self, recycled: &Recycled) -> Self {
         Self {
             recycled: self.recycled.merge(recycled),
@@ -466,6 +497,7 @@ impl Scope {
     }
 
     /// Returns a random one of the models of type `N` that the create recycles.
+    #[cfg(feature = "factories")]
     fn pick<N: Model>(&self) -> Option<N> {
         let late = self.late.lock().unwrap_or_else(PoisonError::into_inner).clone();
         self.recycled.merge(&late).pick()
@@ -480,6 +512,7 @@ impl Scope {
     /// Returns the cell that holds the parent of the `for_` call `id` for the rows of this create.
     ///
     /// When the scope has a recycled model, the cell starts with it.
+    #[cfg(feature = "factories")]
     fn shared<N: Model>(&self, id: u64) -> Arc<OnceCell<N>> {
         if let Some(cell) = self.shared.lock().unwrap_or_else(PoisonError::into_inner).get(&id) {
             return Arc::clone(
@@ -506,6 +539,7 @@ impl Scope {
 
 /// The parent that `for_` gives each row.
 #[doc(hidden)]
+#[cfg(feature = "factories")]
 pub enum Shared<N: Model> {
     Model(N),
     /// A factory, which creates one parent for the rows of each create with that create's scope.
@@ -514,8 +548,10 @@ pub enum Shared<N: Model> {
 }
 
 /// Creates a factory's model with the scope of the factory that it runs for.
+#[cfg(feature = "factories")]
 type MakeFactory<N> = Arc<dyn Fn(&Scope) -> BoxFuture<'static, Result<N>> + Send + Sync>;
 
+#[cfg(feature = "factories")]
 impl<N: Model> fmt::Debug for Shared<N> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -525,6 +561,7 @@ impl<N: Model> fmt::Debug for Shared<N> {
     }
 }
 
+#[cfg(feature = "factories")]
 impl<N: Model> Shared<N> {
     fn get(&self, scope: &Scope, id: u64) -> Parent<N> {
         match self {
@@ -557,23 +594,27 @@ impl<N: Model> Shared<N> {
     label = "expected a model, a reference to one, or a factory",
     note = "a create makes its model once; pass the factory, which `for_` runs for each `create`"
 )]
+#[cfg(feature = "factories")]
 pub trait ForParent<N: Model> {
     #[doc(hidden)]
     fn __for_parent(self) -> Shared<N>;
 }
 
+#[cfg(feature = "factories")]
 impl<N: Model> ForParent<N> for N {
     fn __for_parent(self) -> Shared<N> {
         Shared::Model(self)
     }
 }
 
+#[cfg(feature = "factories")]
 impl<N: Model> ForParent<N> for &N {
     fn __for_parent(self) -> Shared<N> {
         Shared::Model(self.clone())
     }
 }
 
+#[cfg(feature = "factories")]
 impl<N: Model> ForParent<N> for Factory<N> {
     fn __for_parent(self) -> Shared<N> {
         Shared::Factory(Arc::new(move |scope| self.build(scope, 0).run()))
@@ -581,6 +622,7 @@ impl<N: Model> ForParent<N> for Factory<N> {
 }
 
 /// Returns a new id for one `for_` call, whose parent the rows of each `create` share.
+#[cfg(feature = "factories")]
 fn shared_id() -> u64 {
     static SHARED: AtomicU64 = AtomicU64::new(0);
     SHARED.fetch_add(1, Ordering::Relaxed)
@@ -594,12 +636,14 @@ fn shared_id() -> u64 {
     label = "expected a `#[belongs_to]` or `#[morph_to]` relation",
     note = "`for_` sets a `#[belongs_to]` or `#[morph_to]` parent; create other related models with `has`"
 )]
+#[cfg(feature = "factories")]
 pub trait ParentQuery<M: Model, P>: Sized {
     fn __for<R>(factory: Factory<M>, relation: R, parent: P) -> Factory<M>
     where
         R: Fn(&M) -> Self + Copy + Send + Sync + 'static;
 }
 
+#[cfg(feature = "factories")]
 impl<M: Model + __BelongsTo<N>, N: Model, P: ForParent<N>> ParentQuery<M, P> for Builder<N> {
     #[track_caller]
     fn __for<R>(factory: Factory<M>, relation: R, parent: P) -> Factory<M>
@@ -619,6 +663,7 @@ impl<M: Model + __BelongsTo<N>, N: Model, P: ForParent<N>> ParentQuery<M, P> for
     }
 }
 
+#[cfg(feature = "factories")]
 impl<K: MorphField, P: ForMorph<K::Enum>> ParentQuery<K::Parent, P> for MorphQuery<K> {
     fn __for<R>(factory: Factory<K::Parent>, _relation: R, parent: P) -> Factory<K::Parent>
     where
@@ -634,6 +679,7 @@ impl<K: MorphField, P: ForMorph<K::Enum>> ParentQuery<K::Parent, P> for MorphQue
 ///
 /// The parent is a model of the `#[morph]` enum `E`, a reference to one, or a factory for one.
 #[doc(hidden)]
+#[cfg(feature = "factories")]
 pub type MorphShared<E> = Arc<dyn Fn(&Scope, u64) -> MorphParent<E> + Send + Sync>;
 
 /// A parent that [`Factory::for_`] gives every row through a `#[morph_to]` relation.
@@ -644,6 +690,7 @@ pub type MorphShared<E> = Arc<dyn Fn(&Scope, u64) -> MorphParent<E> + Send + Syn
     label = "expected a reference to a model of the `#[morph]` enum, or a factory of one",
     note = "pass one of the enum's models, such as `&post`, or a factory such as `Post::factory()`"
 )]
+#[cfg(feature = "factories")]
 pub trait ForMorph<E: Morph> {
     #[doc(hidden)]
     fn __for_morph(self) -> MorphShared<E>;
@@ -651,6 +698,7 @@ pub trait ForMorph<E: Morph> {
 
 /// Converts the `for_` parent `parent` into one of `E`'s models.
 #[doc(hidden)]
+#[cfg(feature = "factories")]
 pub fn __for_morph<E, N>(parent: impl ForParent<N>) -> MorphShared<E>
 where
     E: Morph + Variant<N>,
@@ -660,12 +708,14 @@ where
     Arc::new(move |scope, id| MorphParent::__of(parent.get(scope, id)))
 }
 
+#[cfg(feature = "factories")]
 impl<E: Morph + Variant<N>, N: Model> ForMorph<E> for &N {
     fn __for_morph(self) -> MorphShared<E> {
         __for_morph::<E, N>(self)
     }
 }
 
+#[cfg(feature = "factories")]
 impl<E: Morph + Variant<N>, N: Model> ForMorph<E> for Factory<N> {
     fn __for_morph(self) -> MorphShared<E> {
         __for_morph::<E, N>(self)
@@ -683,6 +733,7 @@ impl Recycled {
         Self(Arc::new(recycled))
     }
 
+    #[cfg(feature = "factories")]
     fn merge(&self, other: &Self) -> Self {
         if other.0.is_empty() {
             return self.clone();
@@ -693,6 +744,7 @@ impl Recycled {
     }
 
     /// Returns a random one of the recycled models of type `N`.
+    #[cfg(feature = "factories")]
     fn pick<N: Model>(&self) -> Option<N> {
         let models: Vec<&N> = self
             .0
@@ -718,6 +770,7 @@ thread_local! {
 struct Building;
 
 impl Building {
+    #[cfg(feature = "factories")]
     fn enter(scope: &Scope) -> Self {
         BUILDING.with_borrow_mut(|scopes| scopes.push(scope.clone()));
         Self
@@ -738,6 +791,7 @@ impl Drop for Building {
 ///
 /// A factory's definitions and states share one hash for each password in the application, so
 /// creating many users hashes their password only once.
+#[cfg(feature = "factories")]
 pub(super) fn hash(password: String) -> BoxFuture<'static, Result<PasswordHash>> {
     let shared = Building::current().and_then(|_| Context::current()).map(|context| {
         let mut passwords = context
@@ -753,6 +807,12 @@ pub(super) fn hash(password: String) -> BoxFuture<'static, Result<PasswordHash>>
             None => crate::hash::make(password).await,
         }
     })
+}
+
+/// Returns the hash of `password`.
+#[cfg(not(feature = "factories"))]
+pub(super) fn hash(password: String) -> BoxFuture<'static, Result<PasswordHash>> {
+    Box::pin(crate::hash::make(password))
 }
 
 /// Models of `N` for [`Factory::recycle`], which may be a model, a reference to one, or a `Vec` or
@@ -821,6 +881,7 @@ impl<N: Model> fmt::Debug for Children<N> {
 }
 
 impl<N: Model> Children<N> {
+    #[cfg(feature = "factories")]
     fn created(count: usize, factory: Factory<N>) -> Self {
         Self {
             count,
@@ -867,24 +928,28 @@ pub trait IntoChildren<P: Model, Q: RelationQuery> {
     fn __children(self) -> Children<Q::Related>;
 }
 
+#[cfg(feature = "factories")]
 impl<P: Model + __Has<N>, N: Model> IntoChildren<P, Builder<N>> for Factory<N> {
     fn __children(self) -> Children<N> {
         Children::created(1, self)
     }
 }
 
+#[cfg(feature = "factories")]
 impl<P: Model, N: Model, J: JoinItem<N>> IntoChildren<P, ManyToMany<P, N, J>> for Factory<N> {
     fn __children(self) -> Children<N> {
         Children::created(1, self)
     }
 }
 
+#[cfg(feature = "factories")]
 impl<P: Model + __HasMany<N>, N: Model> IntoChildren<P, Builder<N>> for Many<N> {
     fn __children(self) -> Children<N> {
         Children::created(self.count, self.factory)
     }
 }
 
+#[cfg(feature = "factories")]
 impl<P: Model, N: Model, J: JoinItem<N>> IntoChildren<P, ManyToMany<P, N, J>> for Many<N> {
     fn __children(self) -> Children<N> {
         Children::created(self.count, self.factory)
