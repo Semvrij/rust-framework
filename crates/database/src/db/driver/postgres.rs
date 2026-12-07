@@ -965,7 +965,9 @@ impl PgRow {
     pub(crate) fn decode_bytes(&self, index: usize) -> crate::Result<Vec<u8>> {
         let ty = self.column_type(index);
         let bytes = self.bytes(index)?;
-        if *ty != Type::BYTEA {
+        // A type PostgreSQL doesn't define itself, like an extension's or a user-defined type, has
+        // no decoder, so its raw binary value is the only way to read it.
+        if *ty != Type::BYTEA && Type::from_oid(ty.oid()).is_some() {
             return Err(type_mismatch("Vec<u8>", ty));
         }
         Ok(bytes.to_vec())

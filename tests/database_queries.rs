@@ -1066,6 +1066,58 @@ async fn mysql_does_not_reuse_a_connection_whose_query_was_cancelled() -> larave
 #[cfg(feature = "database-postgres")]
 #[tokio::test]
 #[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
+async fn postgres_reads_types_without_a_decoder_as_raw_bytes() -> laravel::Result<()> {
+    let mut config = ConnectionConfig::new(std::env::var("LARAVEL_TEST_POSTGRES_URL")?);
+    config.max_connections = 1;
+    let connection = DatabaseManager::new(&Database::default(), "/tmp").connect(config)?;
+    connection
+        .query(
+            "DROP TYPE IF EXISTS laravel_raw_pair;
+            DROP TYPE IF EXISTS laravel_raw_mood;
+            CREATE TYPE laravel_raw_pair AS (value INTEGER);
+            CREATE TYPE laravel_raw_mood AS ENUM ('happy')",
+        )
+        .unprepared()
+        .await?;
+
+    assert_eq!(
+        connection
+            .query("SELECT ROW(7)::laravel_raw_pair")
+            .scalar::<Vec<u8>>()
+            .await?,
+        Some(vec![0, 0, 0, 1, 0, 0, 0, 23, 0, 0, 0, 4, 0, 0, 0, 7])
+    );
+    assert_eq!(
+        connection
+            .query("SELECT 'happy'::laravel_raw_mood")
+            .scalar::<Vec<u8>>()
+            .await?,
+        Some(b"happy".to_vec())
+    );
+    assert_eq!(
+        connection.query("SELECT '\\x0102'::bytea").scalar::<Vec<u8>>().await?,
+        Some(vec![1, 2])
+    );
+    assert!(connection.query("SELECT 7").scalar::<Vec<u8>>().await.is_err());
+    assert!(
+        connection
+            .query("SELECT 'text'::text")
+            .scalar::<Vec<u8>>()
+            .await
+            .is_err()
+    );
+
+    connection
+        .query("DROP TYPE laravel_raw_pair; DROP TYPE laravel_raw_mood")
+        .unprepared()
+        .await?;
+    connection.close().await;
+    Ok(())
+}
+
+#[cfg(feature = "database-postgres")]
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
 async fn postgres_statement_cache_handles_plan_cache_mode_mixed_types_and_schema_changes() -> laravel::Result<()> {
     let url = std::env::var("LARAVEL_TEST_POSTGRES_URL")?;
     let mut config = ConnectionConfig::new(url.clone());
