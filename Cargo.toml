@@ -272,7 +272,7 @@ cliclack = "0.5"
 comfy-table = { version = "7.2", default-features = false, features = ["tty"] }
 console = "0.16"
 cookie = { version = "0.18", features = ["percent-encode"] }
-cronexpr = "1.7"
+cronexpr = "2"
 deunicode = "1"
 dotenvy = "0.15"
 email_address = { version = "0.2.9", default-features = false }
