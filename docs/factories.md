@@ -20,6 +20,7 @@
     - [Passwords](#passwords)
     - [Repeatable values](#repeatable-values)
 - [Testing with factories](#testing-with-factories)
+    - [Leaving factories out of a build](#leaving-factories-out-of-a-build)
 
 <a name="introduction"></a>
 ## Introduction
@@ -558,3 +559,35 @@ async fn users_can_delete_their_posts(app: Application) -> laravel::Result<()> {
 ```
 
 Because fake values vary on every test run, assert against values your test set explicitly or read them from the returned factory models (such as `user.email`).
+
+<a name="leaving-factories-out-of-a-build"></a>
+### Leaving factories out of a build
+
+Factories and their fake data are in the `factories` feature, which is on by default. When your application only runs factories in its tests, you may leave them out of the binary you deploy: turn off the default features, put your own factories behind a feature of your application, and let the tests turn that feature on through a dev-dependency on the application itself:
+
+```toml
+# Cargo.toml
+[features]
+factories = ["laravel-rust/factories"]
+
+[dependencies]
+laravel-rust = { version = "0.2", default-features = false, features = ["inertia", "minijinja", "database-postgres"] }
+
+[dev-dependencies]
+my-app = { path = ".", features = ["factories"] }
+```
+
+```rust
+#[cfg(feature = "factories")]
+#[factory(User)]
+pub struct UserFactory;
+
+#[cfg(feature = "factories")]
+impl UserFactory {
+    fn definition(fake: &mut Faker) -> impl IntoCreate<User> {
+        create!(User { name: fake.name() })
+    }
+}
+```
+
+`cargo build` then compiles the application without factories, while `cargo test` compiles it with them.
