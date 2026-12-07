@@ -208,6 +208,65 @@ async fn scalars_and_result_groups_preserve_empty_null_and_multiple_completion_s
 }
 
 #[tokio::test]
+async fn sqlite_affected_rows_exclude_rows_changed_by_cascades_and_triggers() -> laravel::Result<()> {
+    let connection = connection()?;
+    connection
+        .query(
+            "CREATE TABLE parents (id INTEGER PRIMARY KEY);
+            CREATE TABLE children (id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parents (id) ON DELETE CASCADE, name TEXT);
+            CREATE TABLE audits (child_id INTEGER);
+            CREATE TRIGGER audit_children AFTER UPDATE ON children BEGIN INSERT INTO audits VALUES (new.id); END;
+            INSERT INTO parents VALUES (1), (2), (3), (4);
+            INSERT INTO children VALUES (1, 1, 'a'), (2, 1, 'b'), (3, 2, 'c'), (4, 3, 'd'), (5, 4, 'e')",
+        )
+        .unprepared()
+        .await?;
+
+    assert_eq!(connection.query("DELETE FROM parents WHERE id = 1").delete().await?, 1);
+    assert_eq!(
+        connection
+            .query("UPDATE children SET name = 'z' WHERE id IN (3, 4)")
+            .update()
+            .await?,
+        2
+    );
+    assert_eq!(
+        connection
+            .query("CREATE TABLE notes (id INTEGER)")
+            .statement()
+            .await?
+            .rows_affected(),
+        0
+    );
+
+    let sets = connection
+        .query("DELETE FROM parents WHERE id = 2 RETURNING id; SELECT 1")
+        .select_result_sets()
+        .await?;
+    assert_eq!(sets[0].result.rows_affected(), 1);
+    assert_eq!(sets[1].result.rows_affected(), 0);
+
+    let result = connection
+        .query("UPDATE children SET name = 'y' WHERE id = 5; DELETE FROM parents WHERE id = 3; CREATE TABLE logs (id INTEGER)")
+        .unprepared()
+        .await?;
+    assert_eq!(result.rows_affected(), 2);
+    assert_eq!(connection.query("DELETE FROM parents").delete().await?, 1);
+    assert_eq!(
+        connection
+            .query("SELECT COUNT(*) FROM children")
+            .scalar::<i64>()
+            .await?,
+        Some(0)
+    );
+    assert_eq!(
+        connection.query("SELECT COUNT(*) FROM audits").scalar::<i64>().await?,
+        Some(3)
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn query_errors_preserve_native_classification_and_binding_privacy() -> laravel::Result<()> {
     let connection = connection()?;
     connection

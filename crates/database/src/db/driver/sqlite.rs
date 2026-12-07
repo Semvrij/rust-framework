@@ -445,15 +445,7 @@ fn worker_loop(conn: Connection, rx: &mpsc::Receiver<Command>) {
                 let _ = reply.send(conn.execute_batch("").map_err(map_rusqlite_error));
             }
             Command::ExecuteSimple { sql, reply } => {
-                let res = (|| {
-                    let before = conn.total_changes();
-                    conn.execute_batch(&sql).map_err(map_rusqlite_error)?;
-                    let diff = conn.total_changes().saturating_sub(before);
-                    Ok(DriverResult {
-                        rows_affected: diff,
-                        last_insert_id: Some(LastInsertId::Signed(conn.last_insert_rowid())),
-                    })
-                })();
+                let res = run_execute_simple(&conn, &sql);
                 let _ = reply.send(res);
             }
             Command::ColumnNames { sql, reply } => {
@@ -576,6 +568,34 @@ fn run_query_one(
     })
 }
 
+/// The rows the last statement changed itself, as the other drivers count them: not the rows a
+/// foreign key action or trigger changed, and 0 for a statement that changed nothing, since
+/// SQLite keeps the previous count after a statement that isn't an insert, update, or delete.
+fn changes_since(conn: &Connection, total_before: u64) -> u64 {
+    if conn.total_changes() == total_before {
+        0
+    } else {
+        conn.changes()
+    }
+}
+
+fn run_execute_simple(conn: &Connection, sql: &str) -> Result<DriverResult, DatabaseError> {
+    use rusqlite::fallible_iterator::FallibleIterator as _;
+
+    let mut rows_affected = 0;
+    let mut batch = rusqlite::Batch::new(conn, sql);
+    while let Some(mut stmt) = batch.next().map_err(map_rusqlite_error)? {
+        let before = conn.total_changes();
+        stmt.raw_query().next().map_err(map_rusqlite_error)?;
+        drop(stmt);
+        rows_affected += changes_since(conn, before);
+    }
+    Ok(DriverResult {
+        rows_affected,
+        last_insert_id: Some(LastInsertId::Signed(conn.last_insert_rowid())),
+    })
+}
+
 fn run_execute(
     conn: &Connection,
     sql: &str,
@@ -590,7 +610,7 @@ fn run_execute(
         while rows.next().map_err(map_rusqlite_error)?.is_some() {}
         Ok(())
     })?;
-    let rows_affected = conn.total_changes().saturating_sub(before);
+    let rows_affected = changes_since(conn, before);
     Ok(DriverResult {
         rows_affected,
         last_insert_id: Some(LastInsertId::Signed(conn.last_insert_rowid())),
@@ -619,7 +639,8 @@ fn run_result_sets(
         offset += count;
         let before = conn.total_changes();
         let rows = read_rows_from_stmt(&mut stmt, slice)?;
-        let rows_affected = conn.total_changes().saturating_sub(before);
+        drop(stmt);
+        let rows_affected = changes_since(conn, before);
         let result = DriverResult {
             rows_affected,
             last_insert_id: Some(LastInsertId::Signed(conn.last_insert_rowid())),
