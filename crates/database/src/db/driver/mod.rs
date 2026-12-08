@@ -60,7 +60,6 @@ pub(crate) enum LastInsertId {
 #[cfg(any(feature = "database-postgres", feature = "database-mysql"))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub(crate) enum ParamKind {
-    Null,
     Bool,
     I16,
     I32,
@@ -84,24 +83,23 @@ pub(crate) enum ParamKind {
 impl ParamKind {
     pub(crate) fn of(value: &Value<'_>) -> Self {
         match value {
-            Value::Boolean(Some(_)) => Self::Bool,
-            Value::SmallInteger(Some(_)) => Self::I16,
-            Value::Integer(Some(_)) => Self::I32,
-            Value::BigInteger(Some(_)) => Self::I64,
-            Value::UnsignedInteger(Some(_)) => Self::U64,
-            Value::Real(Some(_)) => Self::F32,
-            Value::Double(Some(_)) => Self::F64,
-            Value::Text(Some(_)) | Value::Ulid(Some(_)) => Self::Text,
-            Value::Binary(Some(_)) => Self::Binary,
-            Value::Date(Some(_)) => Self::Date,
-            Value::Time(Some(_)) => Self::Time,
-            Value::DateTime(Some(_)) => Self::DateTime,
-            Value::Timestamp(Some(_)) => Self::Timestamp,
-            Value::Decimal(Some(_)) => Self::Decimal,
-            Value::Json(Some(_)) => Self::Json,
-            Value::Uuid(Some(_)) => Self::Uuid,
-            Value::Vector(Some(_)) => Self::Vector,
-            _ => Self::Null,
+            Value::Boolean(_) => Self::Bool,
+            Value::SmallInteger(_) => Self::I16,
+            Value::Integer(_) => Self::I32,
+            Value::BigInteger(_) => Self::I64,
+            Value::UnsignedInteger(_) => Self::U64,
+            Value::Real(_) => Self::F32,
+            Value::Double(_) => Self::F64,
+            Value::Text(_) | Value::Ulid(_) => Self::Text,
+            Value::Binary(_) => Self::Binary,
+            Value::Date(_) => Self::Date,
+            Value::Time(_) => Self::Time,
+            Value::DateTime(_) => Self::DateTime,
+            Value::Timestamp(_) => Self::Timestamp,
+            Value::Decimal(_) => Self::Decimal,
+            Value::Json(_) => Self::Json,
+            Value::Uuid(_) => Self::Uuid,
+            Value::Vector(_) => Self::Vector,
         }
     }
 }
@@ -118,7 +116,7 @@ enum ParamKinds {
 impl ParamKinds {
     fn from_values(params: &[Value<'_>]) -> Self {
         if params.len() <= 16 {
-            let mut buf = [ParamKind::Null; 16];
+            let mut buf = [ParamKind::Text; 16];
             for (slot, value) in buf.iter_mut().zip(params) {
                 *slot = ParamKind::of(value);
             }

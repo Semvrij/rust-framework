@@ -1190,3 +1190,98 @@ async fn page_with_status_preserves_page_type_for_document_and_inertia_visits() 
         .component("Errors/TooManyAttempts")
         .equals("seconds", 30);
 }
+
+#[tokio::test]
+async fn an_expired_inertia_form_redirects_back_without_catching_other_forbidden_errors() {
+    use laravel::http::middleware::TokenMismatch;
+    use laravel::http::{Redirect, Request};
+
+    struct ShareNotice;
+
+    impl inertia::Middleware for ShareNotice {
+        fn version(&self) -> Option<String> {
+            Some("1".to_owned())
+        }
+
+        async fn share(&self, request: &Request) -> laravel::Result<Props> {
+            Ok(props! {
+                status => request.session()?.get::<String>("status"),
+            })
+        }
+    }
+
+    let dir =
+        crate::support::TempDir::with_files("inertia-csrf-expired", &[("resources/views/app.html", "{{ inertia }}")]);
+    let app = Application::configure()
+        .replace_env(Env::from_iter([("APP_BASE_PATH", dir.to_str().unwrap())]))
+        .with_config(|config, _| {
+            config.app.name = "Test".to_owned();
+            config.app.key = Some(Encrypter::generate_key(Cipher::Aes256Cbc));
+            config.session.driver = Driver::Memory;
+            config.session.cookie = "test_session".to_owned();
+        })
+        .with_middleware(|middleware, _| {
+            middleware.web(|web| {
+                web.append(inertia::middleware(ShareNotice));
+            });
+        })
+        .with_errors(|errors, _| {
+            errors.render(|_: &TokenMismatch, request, _| {
+                if request.header("X-Inertia").is_some() {
+                    return Some(
+                        Redirect::back()
+                            .status(303)
+                            .with("status", "The page expired. Please try again."),
+                    );
+                }
+
+                None
+            });
+        })
+        .with_routing(|routing, _| {
+            routing.web(|route: &mut Router| {
+                route.inertia("/profile", "Profile");
+                route.patch("/profile", async || "saved");
+                route.patch("/forbidden", async || -> laravel::Result<&'static str> {
+                    laravel::abort!(403, "Denied.");
+                });
+            });
+        })
+        .create();
+
+    let expired = app
+        .patch("/profile")
+        .header("x-inertia", "true")
+        .header("x-inertia-version", "1")
+        .header("sec-fetch-site", "cross-site")
+        .header("referer", "/profile")
+        .form([("_token", "stale")])
+        .await;
+    expired.assert_status(303).assert_redirect_to("/profile");
+
+    app.get("/profile")
+        .with_cookies_from(&expired)
+        .header("x-inertia", "true")
+        .header("x-inertia-version", "1")
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("Profile")
+        .equals("status", "The page expired. Please try again.");
+
+    app.patch("/profile")
+        .header("sec-fetch-site", "cross-site")
+        .await
+        .assert_status(403)
+        .assert_header("x-csrf-error", "token-mismatch")
+        .assert_see("CSRF token mismatch.");
+
+    app.patch("/forbidden")
+        .header("x-inertia", "true")
+        .header("x-inertia-version", "1")
+        .header("referer", "/profile")
+        .await
+        .assert_status(403)
+        .assert_header_missing("x-csrf-error")
+        .assert_see("Denied.");
+}

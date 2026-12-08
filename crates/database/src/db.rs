@@ -317,13 +317,17 @@ impl DatabaseManager {
     /// Return the default connection name, or the name a surrounding
     /// [`using_connection`](Self::using_connection) set for this task.
     pub fn default_connection_name(&self) -> String {
-        defaults::name(self.id).unwrap_or_else(|| {
-            self.registry
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .default
-                .clone()
-        })
+        defaults::name(self.id).unwrap_or_else(|| self.configured_default_connection_name())
+    }
+
+    /// Return the application's default connection name, ignoring any surrounding
+    /// [`using_connection`](Self::using_connection), as code that runs outside the scope sees it.
+    pub(crate) fn configured_default_connection_name(&self) -> String {
+        self.registry
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .default
+            .clone()
     }
 
     /// Return every registered connection name in sorted order, including connections never used.

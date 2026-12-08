@@ -295,6 +295,19 @@ let users = db::query!("SELECT * FROM users WHERE role IN ({...roles})")
 
 An empty list returns an error without running the query, so check for one first when the list comes from input. Place captures outside SQL quotes and comments, and write a literal brace as `{{` or `}}`.
 
+> [!NOTE]
+> On PostgreSQL, string, `Ulid`, JSON, and `Vector` bindings leave their SQL type for PostgreSQL to infer so native enums, `citext`, and `char(n)` indexes work without casts. When a raw SQL expression gives PostgreSQL no column or operator to infer the type from, such as `concat('%', {search}, '%')` or `({status} IS NULL OR status = {status})`, cast the placeholder in SQL:
+>
+> ```rust
+> let search = "taylor";
+>
+> let users = db::query!(
+>     "SELECT * FROM users WHERE name ILIKE concat('%', {search}::text, '%')"
+> )
+> .select()
+> .await?;
+> ```
+
 <a name="bulk-row-expansion"></a>
 #### Inserting many rows
 

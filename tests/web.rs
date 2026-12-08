@@ -591,6 +591,11 @@ async fn the_previous_url_is_the_page_before_this_one() {
         .with_cookies_from(&second)
         .await
         .assert_redirect_to("/previous");
+    app.post("/go-back")
+        .header("referer", "https://evil.example/phish")
+        .with_cookies_from(&second)
+        .await
+        .assert_redirect_to("/previous");
 }
 
 #[tokio::test]
@@ -822,17 +827,22 @@ async fn cross_site_writes_without_the_csrf_token_are_rejected() {
     let page = app.get("/token").await;
     let token = page.text();
 
-    cross_site(&app).await.assert_status(419).assert_see("Page Expired");
+    cross_site(&app)
+        .await
+        .assert_status(403)
+        .assert_header("x-csrf-error", "token-mismatch")
+        .assert_see("CSRF token mismatch.");
     // A CSRF token in the query string is never accepted...
     app.post(format!("/echo?_token={token}"))
         .with_cookies_from(&page)
         .header("sec-fetch-site", "cross-site")
         .await
-        .assert_status(419);
+        .assert_status(403);
     cross_site(&app)
         .header("accept", "application/json")
         .await
-        .assert_status(419)
+        .assert_status(403)
+        .assert_header("x-csrf-error", "token-mismatch")
         .assert_json(serde_json::json!({ "message": "CSRF token mismatch." }));
 }
 
@@ -853,7 +863,7 @@ async fn a_long_key_doesnt_make_trimming_json_input_quadratic() {
     body.insert("k".repeat(1024 * 1024), json!(vec![0; 256 * 1024]));
 
     let started = std::time::Instant::now();
-    cross_site(&app).json(body).await.assert_status(419);
+    cross_site(&app).json(body).await.assert_status(403);
 
     assert!(
         started.elapsed() < Duration::from_secs(2),
@@ -886,7 +896,7 @@ async fn the_xsrf_header_only_accepts_the_xsrf_cookie() {
             .with_cookies_from(&page)
             .header("x-xsrf-token", forged)
             .await
-            .assert_status(419);
+            .assert_status(403);
     }
 }
 
@@ -984,7 +994,7 @@ async fn multipart_forms_are_left_for_the_route_to_read() {
         .await
         .assert_ok()
         .assert_see("photo:1000");
-    upload().form([("_token", "forged")]).await.assert_status(419);
+    upload().form([("_token", "forged")]).await.assert_status(403);
 }
 
 #[tokio::test]
@@ -1000,7 +1010,7 @@ async fn excepted_paths_skip_forgery_protection() {
 async fn same_site_writes_need_a_token_unless_allowed() {
     let same_site = |app: &Application| app.post("/echo").header("sec-fetch-site", "same-site");
 
-    same_site(&app(Driver::Memory)).await.assert_status(419);
+    same_site(&app(Driver::Memory)).await.assert_status(403);
 
     let allowing = Application::configure()
         .replace_env(Env::default())
@@ -1013,7 +1023,7 @@ async fn same_site_writes_need_a_token_unless_allowed() {
         })
         .create();
     same_site(&allowing).await.assert_ok();
-    cross_site(&allowing).await.assert_status(419);
+    cross_site(&allowing).await.assert_status(403);
 }
 
 #[tokio::test]
@@ -1073,7 +1083,10 @@ fn origin_only_app() -> Application {
 async fn origin_only_protection_rejects_cross_site_requests_and_sets_no_token() {
     let app = origin_only_app();
 
-    cross_site(&app).await.assert_forbidden();
+    cross_site(&app)
+        .await
+        .assert_forbidden()
+        .assert_header_missing("x-csrf-error");
     app.post("/echo").await.assert_ok();
     assert!(app.get("/show").await.cookie("XSRF-TOKEN").is_none());
 }
@@ -1165,7 +1178,7 @@ async fn routes_can_opt_out_of_group_middleware() {
     app.post("/protected")
         .header("sec-fetch-site", "cross-site")
         .await
-        .assert_status(419);
+        .assert_status(403);
     app.post("/webhook")
         .header("sec-fetch-site", "cross-site")
         .await
@@ -1208,7 +1221,7 @@ async fn groups_opt_their_routes_out_of_middleware() {
     app.post("/protected")
         .header("sec-fetch-site", "cross-site")
         .await
-        .assert_status(419);
+        .assert_status(403);
     for (uri, body) in [
         ("/hooks/stripe", "stripe"),
         ("/hooks/nested", "nested"),

@@ -1,12 +1,10 @@
 use std::ffi::OsString;
-use std::net::SocketAddr;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use axum::serve::ListenerExt as _;
 use futures_util::{FutureExt, future::FusedFuture};
 
-use super::connections::LimitedListener;
+use super::connections::{self, LimitedListener};
 use super::{Application, LoggingError, shutdown_signal, telemetry};
 use crate::config::dotenv;
 use crate::console::markup::clean;
@@ -216,6 +214,7 @@ impl Application {
         let address = listener.local_addr()?;
         let grace = self.config().server.shutdown_timeout;
         let max_connections = self.config().server.max_connections;
+        let idle_timeout = self.config().server.idle_timeout;
         let shared = Arc::clone(&self.shared);
         crate::task::ticks::start(
             &Context::new(Arc::clone(&self.shared), None),
@@ -225,13 +224,9 @@ impl Application {
         console.info(format!("Server running at `http://{address}`. Press Ctrl+C to stop."));
 
         let (stopping, stopped) = tokio::sync::oneshot::channel();
-        // axum gives any `TapIo` listener `ConnectInfo<SocketAddr>`, which our own listener can't implement...
-        let listener = LimitedListener::new(listener, max_connections).tap_io(|_| ());
-        let server = axum::serve(
-            listener,
-            self.router.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .with_graceful_shutdown(async move {
+        let listener = LimitedListener::new(listener, max_connections);
+        let idle = (!idle_timeout.is_zero()).then_some(*idle_timeout);
+        let server = connections::serve(listener, self.router, idle, async move {
             shutdown.await;
             shared.shutdown.begin();
             let _ = stopping.send(());
@@ -246,7 +241,7 @@ impl Application {
             }
         };
 
-        let mut server = std::pin::pin!(server.into_future().fuse());
+        let mut server = std::pin::pin!(server.fuse());
         tokio::select! {
             result = async {
                 let result = server.as_mut().await;
@@ -388,6 +383,7 @@ mod tests {
     use super::*;
     use crate::config::logging::LogChannel;
     use crate::event::{self, Event};
+    use std::net::SocketAddr;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
     use tokio::sync::Notify;
@@ -747,7 +743,7 @@ mod tests {
                 .await
                 .unwrap();
             let observer = app.clone();
-            let (stop, server) = serving(app);
+            let (_, stop, server) = serving(app).await;
             stop.send(()).unwrap();
             tokio::time::timeout(Duration::from_secs(5), observer.shared.shutdown.begun())
                 .await
@@ -882,7 +878,7 @@ mod tests {
                 .await
                 .unwrap();
             let observer = app.clone();
-            let (stop, server) = serving(app);
+            let (_, stop, server) = serving(app).await;
             stop.send(()).unwrap();
             tokio::time::timeout(Duration::from_secs(5), observer.shared.shutdown.begun())
                 .await
@@ -901,21 +897,23 @@ mod tests {
         }
     }
 
-    fn serving(
+    async fn serving(
         app: Application,
     ) -> (
+        SocketAddr,
         tokio::sync::oneshot::Sender<()>,
         tokio::task::JoinHandle<std::io::Result<()>>,
     ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(async move {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
             app.serve_on(listener, &mut Console::captured(), async {
                 let _ = stopped.await;
             })
             .await
         });
-        (stop, server)
+        (address, stop, server)
     }
 
     async fn stopped(mut server: tokio::task::JoinHandle<std::io::Result<()>>) -> std::io::Result<()> {
@@ -984,6 +982,288 @@ mod tests {
         }
     }
 
+    mod idle_timeout {
+        use super::*;
+        use crate::http::Request;
+        use crate::http::sse::EventStream;
+        use hyper_util::rt::TokioIo;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpStream;
+
+        const IDLE: Duration = Duration::from_millis(200);
+        const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+
+        fn app(idle: Duration, max_connections: usize) -> Application {
+            app_noting(idle, max_connections, Arc::default())
+        }
+
+        fn app_noting(idle: Duration, max_connections: usize, entered: Arc<Notify>) -> Application {
+            Application::configure()
+                .replace_env(crate::config::Env::from_iter([("APP_KEY", "")]))
+                .with_config(move |config, _| {
+                    config.server.idle_timeout = idle.into();
+                    config.server.max_connections = max_connections;
+                })
+                .with_routing(|routing, _| {
+                    routing.api_prefix("");
+                    routing.api(|route| {
+                        route.get("/", || async { "Home" });
+                        route.get("/slow", move || {
+                            let entered = Arc::clone(&entered);
+                            async move {
+                                entered.notify_one();
+                                tokio::time::sleep(Duration::from_millis(600)).await;
+                                "Slow"
+                            }
+                        });
+                        route.get("/ip", |request: Request| async move { request.ip().to_string() });
+                        route.get("/stream", || async {
+                            EventStream::channel(async |events| {
+                                events.send("ping").await?;
+                                tokio::time::sleep(Duration::from_secs(30)).await;
+                                Ok(())
+                            })
+                        });
+                        route.get("/upgrade", |mut request: Request| async move {
+                            let upgrade = request
+                                .extensions_mut()
+                                .remove::<hyper::upgrade::OnUpgrade>()
+                                .expect("the request can be upgraded");
+                            tokio::spawn(async move {
+                                let (mut reader, mut writer) = tokio::io::split(TokioIo::new(upgrade.await.unwrap()));
+                                let _ = tokio::io::copy(&mut reader, &mut writer).await;
+                            });
+                            http::Response::builder()
+                                .status(101)
+                                .header("connection", "upgrade")
+                                .header("upgrade", "test")
+                                .body(axum::body::Body::empty())
+                                .unwrap()
+                        });
+                    });
+                })
+                .create()
+        }
+
+        async fn connect(address: SocketAddr, request: &[u8]) -> TcpStream {
+            let mut stream = TcpStream::connect(address).await.unwrap();
+            stream.write_all(request).await.unwrap();
+            stream
+        }
+
+        async fn until_closed(stream: &mut TcpStream) -> Vec<u8> {
+            let mut received = Vec::new();
+            let _ = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut received))
+                .await
+                .expect("the server closes the connection");
+            received
+        }
+
+        async fn closed_after(address: SocketAddr, request: &[u8]) -> (Duration, Vec<u8>) {
+            let started = Instant::now();
+            let received = until_closed(&mut connect(address, request).await).await;
+            (started.elapsed(), received)
+        }
+
+        async fn until_received(stream: &mut TcpStream, text: &str) -> String {
+            let mut received = Vec::new();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !String::from_utf8_lossy(&received).contains(text) {
+                    let mut chunk = [0; 512];
+                    let read = stream.read(&mut chunk).await.unwrap();
+                    assert_ne!(read, 0, "the connection closed before `{text}` arrived");
+                    received.extend_from_slice(&chunk[..read]);
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("`{text}` did not arrive"));
+            String::from_utf8_lossy(&received).into_owned()
+        }
+
+        async fn stays_open(stream: &mut TcpStream) -> bool {
+            tokio::time::timeout(Duration::from_millis(600), async {
+                let mut chunk = [0; 512];
+                while matches!(stream.read(&mut chunk).await, Ok(read) if read > 0) {}
+            })
+            .await
+            .is_err()
+        }
+
+        fn around_the_timeout(elapsed: Duration) {
+            assert!(elapsed >= Duration::from_millis(150), "{elapsed:?}");
+            assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+        }
+
+        async fn stop(stop: tokio::sync::oneshot::Sender<()>, server: tokio::task::JoinHandle<std::io::Result<()>>) {
+            stop.send(()).unwrap();
+            stopped(server).await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn a_connection_that_never_finishes_its_request_head_is_closed() {
+            let (address, stopper, server) = serving(app(IDLE, 0)).await;
+
+            for sent in [&b""[..], b"GET / HTTP/1.1\r\nHost: localhost\r\n"] {
+                let (elapsed, received) = closed_after(address, sent).await;
+
+                around_the_timeout(elapsed);
+                assert!(received.is_empty());
+            }
+            stop(stopper, server).await;
+        }
+
+        #[tokio::test]
+        async fn headers_that_trickle_in_are_cut_off_at_the_timeout_in_total() {
+            let (address, stopper, server) = serving(app(IDLE, 0)).await;
+
+            let started = Instant::now();
+            let mut stream = connect(address, b"").await;
+            for byte in REQUEST.iter().take(REQUEST.len() - 4) {
+                if stream.write_all(&[*byte]).await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let received = until_closed(&mut stream).await;
+            let elapsed = started.elapsed();
+
+            around_the_timeout(elapsed);
+            assert!(elapsed < Duration::from_millis(1200), "{elapsed:?}");
+            assert!(received.is_empty());
+            stop(stopper, server).await;
+        }
+
+        #[tokio::test]
+        async fn a_keep_alive_connection_is_closed_once_it_sits_idle() {
+            let (address, stopper, server) = serving(app(IDLE, 0)).await;
+
+            let (elapsed, received) = closed_after(address, REQUEST).await;
+
+            around_the_timeout(elapsed);
+            assert!(received.starts_with(b"HTTP/1.1 200"), "{received:?}");
+            stop(stopper, server).await;
+        }
+
+        #[tokio::test]
+        async fn a_handler_may_take_longer_than_the_timeout() {
+            let (address, stopper, server) = serving(app(IDLE, 0)).await;
+
+            let mut stream = connect(address, b"GET /slow HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+            let started = Instant::now();
+            let response = until_received(&mut stream, "Slow").await;
+
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+            assert!(started.elapsed() >= Duration::from_millis(600));
+            stop(stopper, server).await;
+        }
+
+        #[tokio::test]
+        async fn event_streams_and_upgraded_connections_outlive_the_timeout() {
+            let (address, stopper, server) = serving(app(IDLE, 0)).await;
+
+            let mut events = connect(address, b"GET /stream HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+            until_received(&mut events, "ping").await;
+            assert!(stays_open(&mut events).await, "the event stream stays open");
+
+            let mut upgraded = connect(
+                address,
+                b"GET /upgrade HTTP/1.1\r\nHost: localhost\r\nConnection: upgrade\r\nUpgrade: test\r\n\r\n",
+            )
+            .await;
+            until_received(&mut upgraded, "\r\n\r\n").await;
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            upgraded.write_all(b"x").await.unwrap();
+            let echoed = tokio::time::timeout(Duration::from_secs(5), upgraded.read_u8())
+                .await
+                .expect("the upgraded connection answers");
+            assert_eq!(echoed.unwrap(), b'x');
+
+            drop((events, upgraded));
+            stop(stopper, server).await;
+        }
+
+        #[tokio::test]
+        async fn a_silent_connection_no_longer_holds_the_only_place_under_the_limit() {
+            let (address, stopper, server) = serving(app(IDLE, 1)).await;
+
+            let started = Instant::now();
+            let _silent = connect(address, b"").await;
+            let response = until_received(&mut connect(address, REQUEST).await, "Home").await;
+
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+            around_the_timeout(started.elapsed());
+            stop(stopper, server).await;
+        }
+
+        #[tokio::test]
+        async fn a_timeout_of_zero_waits_for_silent_connections_forever() {
+            let (address, stopper, server) = serving(app(Duration::ZERO, 1)).await;
+
+            let mut silent = connect(address, b"").await;
+            assert!(stays_open(&mut silent).await, "the silent connection stays open");
+
+            let mut waiting = connect(address, REQUEST).await;
+            assert!(
+                stays_open(&mut waiting).await,
+                "the silent connection holds the only place"
+            );
+
+            drop(silent);
+            until_received(&mut waiting, "Home").await;
+            drop(waiting);
+            stop(stopper, server).await;
+        }
+
+        #[tokio::test]
+        async fn requests_served_by_the_server_know_their_peer() {
+            let (address, stopper, server) = serving(app(IDLE, 0)).await;
+
+            let mut stream = connect(
+                address,
+                b"GET /ip HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+            let received = until_closed(&mut stream).await;
+
+            let response = String::from_utf8_lossy(&received);
+            assert!(response.ends_with("127.0.0.1"), "{response}");
+            stop(stopper, server).await;
+        }
+
+        #[tokio::test]
+        async fn a_timeout_too_long_to_count_does_not_stop_the_server_answering() {
+            let (address, stopper, server) = serving(app(Duration::from_secs(u64::MAX), 0)).await;
+
+            let response = until_received(&mut connect(address, REQUEST).await, "Home").await;
+
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+            stop(stopper, server).await;
+        }
+
+        #[tokio::test]
+        async fn stopping_finishes_requests_in_flight_and_ignores_silent_connections() {
+            let entered = Arc::new(Notify::new());
+            let (address, stopper, server) =
+                serving(app_noting(Duration::from_secs(75), 0, Arc::clone(&entered))).await;
+
+            let _silent = connect(address, b"").await;
+            let mut running = connect(address, b"GET /slow HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+            tokio::time::timeout(Duration::from_secs(5), entered.notified())
+                .await
+                .expect("the request reaches its handler");
+            let stopping = Instant::now();
+            stopper.send(()).unwrap();
+
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(!server.is_finished(), "the server waits for the request in flight");
+            let response = until_received(&mut running, "Slow").await;
+            stopped(server).await.unwrap();
+
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+            assert!(stopping.elapsed() < Duration::from_secs(2), "{:?}", stopping.elapsed());
+        }
+    }
+
     #[tokio::test]
     async fn serving_repeats_ticks_through_failures_then_runs_shutdown_ticks_once() {
         use crate::time::ToSpan;
@@ -1032,7 +1312,7 @@ mod tests {
             })
             .create();
         let ticked = app.resolve::<Ticked>().await;
-        let (stop, server) = serving(app);
+        let (_, stop, server) = serving(app).await;
 
         tokio::time::timeout(Duration::from_secs(5), async {
             while reported.load(Ordering::SeqCst) < 3 {
@@ -1160,7 +1440,7 @@ mod tests {
             .unwrap();
         })
         .await;
-        let (stop, server) = serving(app);
+        let (_, stop, server) = serving(app).await;
 
         tokio::time::sleep(Duration::from_millis(20)).await;
         stop.send(()).unwrap();
@@ -1210,7 +1490,7 @@ mod tests {
                     }
                 })
                 .create();
-            let (stop, server) = serving(app);
+            let (_, stop, server) = serving(app).await;
             tokio::time::timeout(Duration::from_secs(5), entered.notified())
                 .await
                 .unwrap();

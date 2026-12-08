@@ -74,7 +74,17 @@ impl PgConn {
     ) -> Result<Self, DatabaseError> {
         let mut config = tokio_postgres::Config::new();
         if let Some(socket) = &options.socket {
+            // tokio-postgres only connects through a socket path on Unix.
+            #[cfg(unix)]
             config.host_path(socket);
+            #[cfg(not(unix))]
+            return Err(DatabaseError::Io(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                format!(
+                    "PostgreSQL can't connect through the Unix socket {} on this platform",
+                    socket.display()
+                ),
+            )));
         } else {
             config.host(&options.host);
         }
@@ -469,24 +479,26 @@ impl PgConn {
     }
 }
 
-/// Chooses the PostgreSQL parameter OID hint for `Parse`. Leaving `Null`, `Text`, `Decimal`,
-/// `Json`, `Vector`, and `Ulid` as OID 0 lets PostgreSQL infer custom enum, domain, `citext`,
-/// `json`/`jsonb`, `numeric`, `inet`, `uuid`, and `vector` types directly from SQL context.
+/// Chooses the PostgreSQL parameter OID hint for `Parse`. Typed primitives (including their `None`
+/// values) and `Decimal` send concrete OIDs, while `Text`, `Ulid`, `Json`, and `Vector` send OID 0
+/// so PostgreSQL infers custom enums, domains, `citext`, `bpchar`, `inet`, `json`/`jsonb`, and
+/// `vector` directly from SQL context.
 fn param_oid_hint(value: &Value<'_>) -> Type {
     match value {
-        Value::Boolean(Some(_)) => Type::BOOL,
-        Value::SmallInteger(Some(_)) => Type::INT2,
-        Value::Integer(Some(_)) => Type::INT4,
-        Value::BigInteger(Some(_)) | Value::UnsignedInteger(Some(_)) => Type::INT8,
-        Value::Real(Some(_)) => Type::FLOAT4,
-        Value::Double(Some(_)) => Type::FLOAT8,
-        Value::Binary(Some(_)) => Type::BYTEA,
-        Value::Date(Some(_)) => Type::DATE,
-        Value::Time(Some(_)) => Type::TIME,
-        Value::DateTime(Some(_)) => Type::TIMESTAMP,
-        Value::Timestamp(Some(_)) => Type::TIMESTAMPTZ,
-        Value::Uuid(Some(_)) => Type::UUID,
-        _ => oid_unspecified(),
+        Value::Boolean(_) => Type::BOOL,
+        Value::SmallInteger(_) => Type::INT2,
+        Value::Integer(_) => Type::INT4,
+        Value::BigInteger(_) | Value::UnsignedInteger(_) => Type::INT8,
+        Value::Real(_) => Type::FLOAT4,
+        Value::Double(_) => Type::FLOAT8,
+        Value::Binary(_) => Type::BYTEA,
+        Value::Date(_) => Type::DATE,
+        Value::Time(_) => Type::TIME,
+        Value::DateTime(_) => Type::TIMESTAMP,
+        Value::Timestamp(_) => Type::TIMESTAMPTZ,
+        Value::Decimal(_) => Type::NUMERIC,
+        Value::Uuid(_) => Type::UUID,
+        Value::Text(_) | Value::Ulid(_) | Value::Json(_) | Value::Vector(_) => oid_unspecified(),
     }
 }
 
@@ -939,24 +951,25 @@ impl PgRow {
                 .ok_or_else(|| crate::error::fail("unsupported PostgreSQL jsonb version byte"))?;
             return Ok(std::str::from_utf8(payload)?.to_owned());
         }
-        // Reject clearly non-text binary built-ins so reading an INT4 as String fails cleanly,
-        // while allowing TEXT, VARCHAR, BPCHAR, CHAR, NAME, JSON, CITEXT, XML, UNKNOWN, enums, and domains.
-        if matches!(
+        // Binary results are a value's text only for these types, enums, and CITEXT, so any other
+        // type (INT4, INET, an array, an extension's HSTORE, ...) fails cleanly instead of reading as
+        // its raw bytes. A domain arrives as its base type.
+        let is_text = matches!(
             *ty,
-            Type::BOOL
-                | Type::INT2
-                | Type::INT4
-                | Type::INT8
-                | Type::FLOAT4
-                | Type::FLOAT8
-                | Type::BYTEA
-                | Type::DATE
-                | Type::TIME
-                | Type::TIMETZ
-                | Type::TIMESTAMP
-                | Type::TIMESTAMPTZ
-                | Type::NUMERIC
-        ) {
+            Type::TEXT
+                | Type::VARCHAR
+                | Type::BPCHAR
+                | Type::CHAR
+                | Type::NAME
+                | Type::JSON
+                | Type::XML
+                | Type::UNKNOWN
+                | Type::CSTRING
+                | Type::REFCURSOR
+                | Type::PG_NODE_TREE
+        ) || matches!(ty.kind(), Kind::Enum(_))
+            || ty.name() == "citext";
+        if !is_text {
             return Err(type_mismatch("String", ty));
         }
         Ok(std::str::from_utf8(bytes)?.to_owned())

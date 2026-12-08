@@ -157,6 +157,8 @@ hmac.workspace = true
 http.workspace = true
 http-body.workspace = true
 http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
 inertia-laravel-rust = { workspace = true, features = ["axum", "ssr"], optional = true }
 inventory.workspace = true
 jiff.workspace = true
@@ -288,6 +290,8 @@ hmac = "0.13"
 http = "1"
 http-body = "1"
 http-body-util = "0.1"
+hyper = { version = "1.6", default-features = false, features = ["http1", "server"] }
+hyper-util = { version = "0.1.5", default-features = false, features = ["tokio", "service"] }
 idna = "1"
 indexmap = { version = "2", features = ["serde"] }
 inertia-laravel-rust = { version = "0.1.2", default-features = false }

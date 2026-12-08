@@ -1172,6 +1172,214 @@ async fn postgres_statement_cache_handles_plan_cache_mode_mixed_types_and_schema
     Ok(())
 }
 
+#[cfg(feature = "database-postgres")]
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
+async fn postgres_types_nullable_primitives_and_decimals_without_retry() -> laravel::Result<()> {
+    use laravel::db::DatabaseError;
+    use laravel::numeric::Decimal;
+    use laravel::str::Uuid;
+    use laravel::time::Timestamp;
+
+    let url = std::env::var("LARAVEL_TEST_POSTGRES_URL")?;
+    let separator = if url.contains('?') { '&' } else { '?' };
+
+    for (cached, url) in [
+        (true, url.clone()),
+        (false, format!("{url}{separator}statement_cache_capacity=0")),
+    ] {
+        let mut config = ConnectionConfig::new(url);
+        config.max_connections = 1;
+        let connection = DatabaseManager::new(&Database::default(), "/tmp").connect(config)?;
+        connection
+            .query(
+                "DROP TABLE IF EXISTS laravel_typed_params;
+                 DROP DOMAIN IF EXISTS laravel_positive_amount;
+                 DROP TYPE IF EXISTS laravel_typed_status;
+                 CREATE TYPE laravel_typed_status AS ENUM ('open', 'closed');
+                 CREATE DOMAIN laravel_positive_amount AS NUMERIC(10, 2) CHECK (VALUE >= 0);
+                 CREATE TABLE laravel_typed_params (
+                     id BIGINT PRIMARY KEY,
+                     status laravel_typed_status NOT NULL,
+                     amount laravel_positive_amount NOT NULL
+                 );
+                 INSERT INTO laravel_typed_params VALUES (1, 'open', 10.50), (2, 'closed', 25.00)",
+            )
+            .unprepared()
+            .await?;
+
+        // Typed NULL primitives keep their OID, work in untyped contexts, and share one prepared statement.
+        let filter_sql = "SELECT count(*) FROM laravel_typed_params WHERE ($1 IS NULL OR id = $1)";
+        for (id, expected) in [(None::<i64>, 2), (Some(1_i64), 1)] {
+            assert_eq!(
+                connection.query(filter_sql).bind(id).scalar::<i64>().await?,
+                Some(expected)
+            );
+        }
+        if cached {
+            let prepared = connection
+                .query("SELECT count(*) FROM pg_prepared_statements WHERE statement = $1")
+                .bind(filter_sql)
+                .scalar::<i64>()
+                .await?;
+            assert_eq!(
+                prepared,
+                Some(1),
+                "Some(i64) and None::<i64> should share one statement"
+            );
+        }
+
+        // Typed NULLs work inside transactions too.
+        let tx_count = connection
+            .transaction(async |tx| {
+                let count = tx
+                    .query("SELECT count(*) FROM laravel_typed_params WHERE ($1 IS NULL OR id = $2)")
+                    .bind(None::<i64>)
+                    .bind(None::<i64>)
+                    .scalar::<i64>()
+                    .await?;
+                let bool_null = tx
+                    .query("SELECT json_build_object('flag', $1, 'id', $2, 'at', $3, 'amount', $4)::text")
+                    .bind(None::<bool>)
+                    .bind(None::<Uuid>)
+                    .bind(None::<Timestamp>)
+                    .bind(None::<Decimal>)
+                    .scalar::<String>()
+                    .await?;
+                assert_eq!(
+                    bool_null.as_deref(),
+                    Some(r#"{"flag" : null, "id" : null, "at" : null, "amount" : null}"#)
+                );
+                Ok(count)
+            })
+            .await?;
+        assert_eq!(tx_count, Some(2));
+
+        // Decimal sends Type::NUMERIC with text format: arithmetic, variadic functions, and numeric domains work.
+        let left: Decimal = "1.25".parse()?;
+        let right: Decimal = "2.50".parse()?;
+        assert_eq!(
+            connection
+                .query("SELECT $1 + $2")
+                .bind(&left)
+                .bind(&right)
+                .scalar::<Decimal>()
+                .await?,
+            Some("3.75".parse()?)
+        );
+        assert_eq!(
+            connection
+                .query("SELECT concat('%', $1, '%')")
+                .bind(&left)
+                .scalar::<String>()
+                .await?
+                .as_deref(),
+            Some("%1.25%")
+        );
+        let domain_amount: Decimal = "10.50".parse()?;
+        assert_eq!(
+            connection
+                .query("SELECT count(*) FROM laravel_typed_params WHERE amount = $1")
+                .bind(&domain_amount)
+                .scalar::<i64>()
+                .await?,
+            Some(1)
+        );
+        let inserted_amount: Decimal = "99.95".parse()?;
+        connection
+            .query("INSERT INTO laravel_typed_params VALUES (3, $1, $2)")
+            .bind("open")
+            .bind(&inserted_amount)
+            .insert()
+            .await?;
+
+        // Text parameters stay untyped for enums, and explicit casts work inside transactions too.
+        connection
+            .transaction(async |tx| {
+                for (status, expected) in [(None::<&str>, 3), (Some("open"), 2)] {
+                    let count = tx
+                        .query("SELECT count(*) FROM laravel_typed_params WHERE ($1::text IS NULL OR status = $2)")
+                        .bind(status)
+                        .bind(status)
+                        .scalar::<i64>()
+                        .await?;
+                    assert_eq!(count, Some(expected));
+                }
+                assert_eq!(
+                    tx.query("SELECT concat('%', $1::text, '%')")
+                        .bind("search")
+                        .scalar::<String>()
+                        .await?
+                        .as_deref(),
+                    Some("%search%")
+                );
+                Ok(())
+            })
+            .await?;
+
+        // Uncast text in an untyped SQL position fails consistently with PostgreSQL's 42P18.
+        let error = connection
+            .query("SELECT concat('%', $1, '%')")
+            .bind("search")
+            .scalar::<String>()
+            .await
+            .expect_err("uncast text in concat should return 42P18");
+        let code = error
+            .downcast_ref::<DatabaseError>()
+            .and_then(DatabaseError::as_server_error)
+            .and_then(|server| server.code.as_deref());
+        assert_eq!(code, Some("42P18"));
+
+        connection
+            .query(
+                "DROP TABLE laravel_typed_params;
+                 DROP DOMAIN laravel_positive_amount;
+                 DROP TYPE laravel_typed_status",
+            )
+            .unprepared()
+            .await?;
+        connection.close().await;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "database-postgres")]
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
+async fn postgres_refuses_to_read_binary_types_as_strings() -> laravel::Result<()> {
+    let mut config = ConnectionConfig::new(std::env::var("LARAVEL_TEST_POSTGRES_URL")?);
+    config.max_connections = 1;
+    let connection = DatabaseManager::new(&Database::default(), "/tmp").connect(config)?;
+    connection
+        .query("CREATE EXTENSION IF NOT EXISTS hstore")
+        .statement()
+        .await?;
+    connection
+        .query("CREATE EXTENSION IF NOT EXISTS citext")
+        .statement()
+        .await?;
+
+    // Each value's binary format is valid UTF-8, so its raw bytes would read as a String.
+    for (sql, type_name) in [
+        ("SELECT '127.0.0.1'::inet", "inet"),
+        ("SELECT ARRAY[1, 2]", "_int4"),
+        ("SELECT 'a=>b'::hstore", "hstore"),
+    ] {
+        let error = connection.query(sql).scalar::<String>().await.unwrap_err();
+        assert!(
+            error.to_string().contains(&format!(
+                "Rust type `String` is not compatible with PostgreSQL type `{type_name}`"
+            )),
+            "{sql}: {error}"
+        );
+    }
+    let citext = connection.query("SELECT 'Taylor'::citext").scalar::<String>().await?;
+    assert_eq!(citext.as_deref(), Some("Taylor"));
+
+    connection.close().await;
+    Ok(())
+}
+
 #[cfg(feature = "database-mysql")]
 #[tokio::test]
 #[ignore = "requires LARAVEL_TEST_MYSQL_URL pointing to a disposable database"]

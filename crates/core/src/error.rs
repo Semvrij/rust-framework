@@ -778,7 +778,6 @@ pub fn returned_here<T>(future: impl Future<Output = Result<T>>) -> impl Future<
 pub fn reason(status: StatusCode) -> &'static str {
     match status.as_u16() {
         413 => "Content Too Large",
-        419 => "Page Expired",
         422 => "Unprocessable Content",
         500 => "Server Error",
         _ => status.canonical_reason().unwrap_or("Error"),

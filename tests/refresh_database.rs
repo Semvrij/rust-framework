@@ -330,6 +330,53 @@ fn postgres_creates_a_database_for_each_concurrent_test_and_survives_failed_quer
 }
 
 #[cfg(feature = "database-postgres")]
+#[test]
+#[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
+fn postgres_pinned_connection_reports_stale_plan_instead_of_aborted_transaction() -> laravel::Result<()> {
+    use laravel::db::DatabaseError;
+
+    let (server, name) = disposable(&std::env::var("LARAVEL_TEST_POSTGRES_URL")?, "stale_plan");
+    let url = format!("{server}/{name}");
+
+    let ran = test(async || {
+        let app = application(&url, users());
+        let conn = database(&app).await?;
+        conn.query("INSERT INTO users (email) VALUES ('taylor@laravel.com')")
+            .insert()
+            .await?;
+
+        // Cache `SELECT *` on the pinned test connection, then alter the table inside the test's transaction.
+        let before = conn.query("SELECT * FROM users").select_one().await?.unwrap();
+        assert_eq!(before.try_get::<String>("email")?, "taylor@laravel.com");
+
+        conn.query("ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'member'")
+            .statement()
+            .await?;
+
+        // Because the pinned connection is inside a transaction, the driver must not retry on the
+        // aborted transaction and turn `0A000` into `25P02`.
+        let error = conn
+            .query("SELECT * FROM users")
+            .select_one()
+            .await
+            .expect_err("cached SELECT * after ALTER TABLE inside a transaction should fail");
+        let code = error
+            .downcast_ref::<DatabaseError>()
+            .and_then(DatabaseError::as_server_error)
+            .and_then(|server| server.code.as_deref());
+        assert_eq!(code, Some("0A000"));
+
+        // The checkout savepoint recovers for the next query, and the evicted statement prepares cleanly.
+        let after = conn.query("SELECT * FROM users").select_one().await?.unwrap();
+        assert_eq!(after.try_get::<String>("role")?, "member");
+        Ok(())
+    });
+
+    drop_postgres_slots(&server, &name)?;
+    ran
+}
+
+#[cfg(feature = "database-postgres")]
 laravel::db::migrations!(fn cache = "tests/fixtures/migrations/cache");
 
 #[cfg(feature = "database-postgres")]

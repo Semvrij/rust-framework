@@ -328,7 +328,8 @@ impl Application {
 
     /// Convert the application into its Axum router, to serve the application yourself.
     ///
-    /// Call [`boot`](Self::boot) before serving the router.
+    /// Call [`boot`](Self::boot) before serving the router. A router you serve yourself has neither
+    /// the connection limit nor the idle timeout.
     pub fn into_router(self) -> axum::Router {
         self.router
     }

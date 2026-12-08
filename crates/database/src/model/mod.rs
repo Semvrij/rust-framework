@@ -80,7 +80,7 @@ pub use self::morph::{
 #[doc(hidden)]
 pub use self::query::{__Connection, __is, __query};
 #[doc(hidden)]
-pub use self::queued::__Models;
+pub use self::queued::{__Models, QueuedKey};
 #[doc(hidden)]
 pub use self::relation::__Counts;
 #[doc(hidden)]

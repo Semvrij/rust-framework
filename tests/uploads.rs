@@ -493,7 +493,7 @@ async fn a_guests_trickled_form_is_scanned_once() {
     .expect("each byte is scanned once, not once for every piece after it")
     .unwrap();
 
-    assert_eq!(response.status(), 419);
+    assert_eq!(response.status(), 403);
 }
 
 #[tokio::test]

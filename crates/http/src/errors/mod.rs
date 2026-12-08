@@ -20,6 +20,7 @@ use crate::error::{Error, ErrorInternals as _};
 use crate::http::{IntoStatusCode, Request, StatusCode};
 use crate::rate_limit::TooManyAttempts;
 use crate::rate_limit::TooManyAttemptsInternals as _;
+use crate::session::TokenMismatch;
 
 #[cfg(feature = "inertia")]
 pub(crate) use self::boundary::RenderRequest;
@@ -132,6 +133,9 @@ impl Errors {
         errors.respond(|mut response, error, _request| {
             if let Some(limited) = error.downcast_ref::<TooManyAttempts>() {
                 append_missing(&limited.headers(), response.headers_mut(), &[]);
+            }
+            if error.is::<TokenMismatch>() && !response.headers().contains_key("x-csrf-error") {
+                response = response.with_header("x-csrf-error", "token-mismatch");
             }
             response
         });
