@@ -20,6 +20,8 @@
     - [Logging out other devices](#logging-out-other-devices)
 - [Changing a password](#changing-a-password)
 - [Stateless authentication](#request-guards)
+    - [Fallback guards](#fallback-guards)
+    - [Optional authentication](#optional-authentication)
 - [Testing](#testing)
 
 <a name="introduction"></a>
@@ -548,6 +550,42 @@ pub async fn me(Authenticated(user): Authenticated<User>) -> Json<User> {
 ```
 
 A request guard needs no session, so it works on routes in the `api` group. Because there's no session there, `login`, `attempt`, `logout`, `logout_current_device`, and `update_password` return a server error on those routes.
+
+<a name="fallback-guards"></a>
+### Fallback guards
+
+To accept more than one request guard on the same route, chain `.or::<G>()`. Laravel tries the guards in order and uses the first user found:
+
+```rust
+route
+    .get("/items", items::index)
+    .middleware(Authenticate::via::<ApiTokens>().or::<DeviceTokens>());
+```
+
+To fall back to the session guard when no request guard matches, chain `.or_session()`. Because session fallback reads the session, use it on routes that have one, such as routes in the `web` group or `api` routes with `EncryptCookies` and `StartSession`. Note that on `web` routes, `PreventRequestForgery` runs before route middleware, so state-changing (`POST`, `PUT`, `PATCH`, `DELETE`) requests from non-browser token clients need CSRF handling or a separate stateless `api` route:
+
+```rust
+route
+    .get("/me", users::me)
+    .middleware(Authenticate::via::<ApiTokens>().or_session());
+```
+
+<a name="optional-authentication"></a>
+### Optional authentication
+
+To allow guests through on a public route that tailors its response when a credential is present, chain `.optional()`. On stateless routes, `Option<Authenticated<User>>` extracts `None` and `Auth<User>::user()` returns `Ok(None)` for guests instead of failing for lack of a session. Without `.or_session()`, `.optional()` ignores session cookies even on `web` routes; chain `.or_session().optional()` (in either order) to try the request guard, then the session guard, and still allow guests:
+
+```rust
+// Bearer token or guest (stateless API route)...
+route
+    .get("/posts", posts::index)
+    .middleware(Authenticate::via::<ApiTokens>().optional());
+
+// Bearer token, browser session, or guest (web route)...
+route
+    .get("/feed", feed::index)
+    .middleware(Authenticate::via::<ApiTokens>().or_session().optional());
+```
 
 <a name="testing"></a>
 ## Testing
