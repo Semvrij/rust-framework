@@ -171,7 +171,7 @@ Laravel hashes passwords using Bcrypt. When you raise `BCRYPT_ROUNDS`, `attempt`
 <a name="throttling-login-attempts"></a>
 ### Throttling login attempts
 
-Throttle your login handler so an attacker can't try thousands of passwords a minute. To count only failed attempts and clear the counter once the user signs in, extract `ValidRequest<Login>` so you have the client's IP address, check the [rate limit](rate-limiting.md#counting-only-some-attempts) before calling `attempt`, and call `hit` only on failure:
+Throttle your login handler so an attacker can't try thousands of passwords a minute. Extract `ValidRequest<Login>` so you have the client's IP address, count the attempt with `rate_limit::attempt` before you check the password, and [clear the count](rate-limiting.md#clearing-attempts) once the user signs in:
 
 ```rust
 use laravel::auth::Auth;
@@ -184,12 +184,11 @@ pub async fn login(auth: Auth<User>, login: ValidRequest<Login>) -> laravel::Res
 
     let key = format!("login:{}|{}", login.email.ascii().to_lowercase(), login.request().ip());
 
-    rate_limit::check(&key, limit).await??;
+    rate_limit::attempt(&key, limit).await??;
 
-    if let Err(error) = auth.attempt(&login.email, &login.password).remember(login.remember).await {
-        rate_limit::hit(&key, limit).await?;
-        return Err(error);
-    }
+    auth.attempt(&login.email, &login.password)
+        .remember(login.remember)
+        .await?;
 
     rate_limit::clear(&key).await?;
 

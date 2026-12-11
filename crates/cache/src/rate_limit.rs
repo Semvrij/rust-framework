@@ -168,8 +168,7 @@ pub async fn attempt(key: &str, limit: Limit) -> Result<Result<Quota, TooManyAtt
 
 /// Say whether an attempt for the key would be within the limit, without counting one.
 ///
-/// Returns the [`Quota`] left now, or [`TooManyAttempts`]. Count the attempt later with [`hit`],
-/// such as only when a login fails.
+/// Returns the [`Quota`] left now, or [`TooManyAttempts`]. Count the attempt later with [`hit`].
 ///
 /// # Errors
 ///
