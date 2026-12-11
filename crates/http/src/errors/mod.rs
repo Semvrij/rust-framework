@@ -27,6 +27,7 @@ pub(crate) use self::boundary::RenderRequest;
 #[doc(hidden)]
 pub use self::boundary::ResponseBoundary;
 pub use laravel_core::error::Frame;
+pub use laravel_core::errors::public_message;
 
 /// Give an error type a response status with `#[status(..)]`, or give each variant of an enum its
 /// own status. When `?` converts an error of the type, the error responds with that status, as
@@ -449,15 +450,7 @@ impl ErrorHandler {
         request: &Request,
     ) -> Response {
         let is_failure = status.is_server_error();
-        // An error raised for the user shows its message, and any other failure doesn't...
-        // Context is for developers, so a client error shows the message of the error that set its status...
-        let message = match (is_failure, cause) {
-            (true, _) if !self.debug && error.is_abort() => error.without_context().to_string(),
-            (true, _) if !self.debug => "Server Error".to_owned(),
-            (true, _) => error.to_string(),
-            (false, Some(cause)) => cause.to_string(),
-            (false, None) => error.without_context().to_string(),
-        };
+        let message = Reporter::public_message_for(error, status, cause, self.debug);
 
         if request.expects_json() {
             let mut body = json!({ "message": message });
@@ -547,6 +540,37 @@ pub(crate) type RenderPage = dyn Fn(StatusCode, &str) -> Response + Send + Sync;
 pub struct Handled {
     pub error: Arc<Error>,
     pub reported: bool,
+}
+
+impl crate::http::Response {
+    /// The error that produced this response, when the error handler rendered it.
+    ///
+    /// Returns `None` for normal responses, including a handler that returned an error status
+    /// directly, such as `(StatusCode::NOT_FOUND, Json(..))`.
+    ///
+    /// ```
+    /// use laravel::errors;
+    /// use laravel::http::{Json, Next, Request, Response, middleware};
+    /// use serde_json::json;
+    ///
+    /// #[middleware]
+    /// async fn format_errors(request: Request, next: Next) -> Response {
+    ///     let response = next.run(request).await;
+    ///
+    ///     let Some(error) = response.error() else {
+    ///         return response;
+    ///     };
+    ///
+    ///     let detail = errors::public_message(error);
+    ///     response
+    ///         .with_body(Json(json!({ "detail": detail })))
+    ///         .with_header("content-type", "application/problem+json")
+    /// }
+    /// ```
+    #[must_use]
+    pub fn error(&self) -> Option<&Error> {
+        self.extensions().get::<Handled>().map(|handled| &*handled.error)
+    }
 }
 
 pub(super) fn append_missing(headers: &HeaderMap, response: &mut HeaderMap, skipped: &[HeaderName]) {

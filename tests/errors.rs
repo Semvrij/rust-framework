@@ -1820,3 +1820,384 @@ async fn capture_backtraces_respects_status_mappings_and_dont_report() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn public_message_applies_safe_client_rules() {
+    let production = Application::configure()
+        .replace_env(Env::from_iter([("APP_DEBUG", "false")]))
+        .with_errors(|errors, _| {
+            errors.status::<PaymentFailed>(402);
+        })
+        .create();
+
+    production
+        .scope(async || {
+            let not_found = laravel::abort(404).context("loading invoice 42 for tenant acme");
+            assert_eq!(laravel::errors::public_message(&not_found), "Not Found");
+
+            let deleted = laravel::abort_with(404, "That post was deleted.").context("tenant acme");
+            assert_eq!(laravel::errors::public_message(&deleted), "That post was deleted.");
+
+            let mapped = laravel::Error::from(PaymentFailed).context("charging order 7");
+            assert_eq!(laravel::errors::public_message(&mapped), "The card was declined");
+
+            let invalid = laravel::Error::from(InvalidInput::new().with("email", "That email is already invited."))
+                .context("inviting member");
+            assert_eq!(
+                laravel::errors::public_message(&invalid),
+                "That email is already invited."
+            );
+
+            let failure = laravel::Error::from(std::io::Error::other("the disk is full")).context("saving upload");
+            assert_eq!(laravel::errors::public_message(&failure), "Server Error");
+
+            let maintenance =
+                laravel::abort_with(503, "We're upgrading. Back in a minute.").context("maintenance flag");
+            assert_eq!(
+                laravel::errors::public_message(&maintenance),
+                "We're upgrading. Back in a minute."
+            );
+        })
+        .await;
+
+    let debug = Application::configure()
+        .replace_env(Env::from_iter([("APP_DEBUG", "true")]))
+        .create();
+
+    debug
+        .scope(async || {
+            let failure = laravel::Error::from(std::io::Error::other("the disk is full"));
+            assert_eq!(laravel::errors::public_message(&failure), "the disk is full");
+        })
+        .await;
+}
+
+#[test]
+#[should_panic(expected = "laravel::errors::public_message()")]
+fn public_message_panics_outside_an_application() {
+    let _ = laravel::errors::public_message(&laravel::abort(404));
+}
+
+#[tokio::test]
+async fn errors_respond_can_format_all_json_errors_with_body_and_public_message() {
+    let app = Application::configure()
+        .replace_env(Env::from_iter([("APP_DEBUG", "false")]))
+        .with_routing(|routing, _| {
+            routing.routes(|route: &mut Router| {
+                route.get("/api/ok", || async { laravel::http::Json(json!({ "ok": true })) });
+                route.get("/api/context", || async {
+                    Err::<(), _>(laravel::abort(404).context("loading invoice 42 for tenant acme"))
+                });
+                route.get("/api/limited", || async {
+                    Err::<(), _>(laravel::abort(429).with_header("retry-after", "60"))
+                });
+                route.post("/api/checkout", checkout);
+                route.post("/api/invite", invite);
+                route.get("/api/disk", disk);
+                route.get("/api/upgrading", || async {
+                    Err::<(), _>(laravel::abort_with(503, "We're upgrading. Back in a minute."))
+                });
+                route.get("/api/panic", || async {
+                    if true {
+                        panic!("secret panic detail");
+                    }
+                });
+            });
+        })
+        .with_errors(|errors, _| {
+            errors.status::<PaymentFailed>(402).respond(|response, error, request| {
+                if !request.expects_json() {
+                    return response;
+                }
+
+                let status = response.status();
+                let mut body = json!({
+                    "type": "about:blank",
+                    "title": status.canonical_reason().unwrap_or("Error"),
+                    "status": status.as_u16(),
+                    "detail": laravel::errors::public_message(error),
+                });
+
+                if let Some(invalid) = error.downcast_ref::<InvalidInput>() {
+                    body["errors"] = json!(invalid);
+                }
+
+                response
+                    .with_body(laravel::http::Json(body))
+                    .with_header("content-type", "application/problem+json")
+            });
+        })
+        .create();
+
+    app.get("/api/context")
+        .header("accept", "application/json")
+        .await
+        .assert_not_found()
+        .assert_header("content-type", "application/problem+json")
+        .assert_exact_json(json!({
+            "type": "about:blank",
+            "title": "Not Found",
+            "status": 404,
+            "detail": "Not Found",
+        }));
+
+    app.get("/api/limited")
+        .header("accept", "application/json")
+        .await
+        .assert_status(429)
+        .assert_header("retry-after", "60")
+        .assert_header("content-type", "application/problem+json")
+        .assert_exact_json(json!({
+            "type": "about:blank",
+            "title": "Too Many Requests",
+            "status": 429,
+            "detail": "Too Many Requests",
+        }));
+
+    app.post("/api/checkout")
+        .header("accept", "application/json")
+        .await
+        .assert_status(402)
+        .assert_error::<PaymentFailed>()
+        .assert_header("content-type", "application/problem+json")
+        .assert_exact_json(json!({
+            "type": "about:blank",
+            "title": "Payment Required",
+            "status": 402,
+            "detail": "The card was declined",
+        }));
+
+    app.post("/api/invite")
+        .header("accept", "application/json")
+        .await
+        .assert_unprocessable()
+        .assert_header("content-type", "application/problem+json")
+        .assert_exact_json(json!({
+            "type": "about:blank",
+            "title": "Unprocessable Entity",
+            "status": 422,
+            "detail": "That email is already invited.",
+            "errors": {
+                "email": ["That email is already invited."],
+            },
+        }));
+
+    app.get("/api/disk")
+        .header("accept", "application/json")
+        .await
+        .assert_server_error()
+        .assert_header("content-type", "application/problem+json")
+        .assert_exact_json(json!({
+            "type": "about:blank",
+            "title": "Internal Server Error",
+            "status": 500,
+            "detail": "Server Error",
+        }));
+
+    app.get("/api/upgrading")
+        .header("accept", "application/json")
+        .await
+        .assert_status(503)
+        .assert_header("content-type", "application/problem+json")
+        .assert_exact_json(json!({
+            "type": "about:blank",
+            "title": "Service Unavailable",
+            "status": 503,
+            "detail": "We're upgrading. Back in a minute.",
+        }));
+
+    app.get("/api/panic")
+        .header("accept", "application/json")
+        .await
+        .assert_server_error()
+        .assert_header("content-type", "application/problem+json")
+        .assert_exact_json(json!({
+            "type": "about:blank",
+            "title": "Internal Server Error",
+            "status": 500,
+            "detail": "Server Error",
+        }));
+
+    app.get("/api/no-such-route")
+        .header("accept", "application/json")
+        .await
+        .assert_not_found()
+        .assert_header("content-type", "application/problem+json")
+        .assert_exact_json(json!({
+            "type": "about:blank",
+            "title": "Not Found",
+            "status": 404,
+            "detail": "Not Found",
+        }));
+
+    app.post("/api/ok")
+        .header("accept", "application/json")
+        .await
+        .assert_status(405)
+        .assert_header("content-type", "application/problem+json")
+        .assert_exact_json(json!({
+            "type": "about:blank",
+            "title": "Method Not Allowed",
+            "status": 405,
+            "detail": "Method Not Allowed",
+        }));
+
+    app.get("/api/context")
+        .await
+        .assert_not_found()
+        .assert_header("content-type", "text/html; charset=utf-8");
+}
+
+struct FormatProblemJson;
+
+impl laravel::http::Middleware for FormatProblemJson {
+    async fn handle(&self, request: Request, next: laravel::http::Next) -> laravel::Result<laravel::http::Response> {
+        let response = next.run(request).await;
+
+        let Some(error) = response.error() else {
+            return Ok(response);
+        };
+
+        let status = response.status();
+        let detail = laravel::errors::public_message(error);
+        let mut body = json!({
+            "status": status.as_u16(),
+            "detail": detail,
+        });
+
+        if let Some(invalid) = error.downcast_ref::<InvalidInput>() {
+            body["errors"] = json!(invalid);
+        }
+
+        Ok(response
+            .with_body(laravel::http::Json(body))
+            .with_header("content-type", "application/problem+json"))
+    }
+}
+
+#[tokio::test]
+async fn response_error_identifies_rendered_errors_in_middleware() {
+    let app = Application::configure()
+        .replace_env(Env::from_iter([("APP_DEBUG", "false")]))
+        .with_routing(|routing, _| {
+            routing.routes(|route: &mut Router| {
+                route.middleware(FormatProblemJson).group(|route| {
+                    route.get("/ok", || async { laravel::http::Json(json!({ "ok": true })) });
+                    route.get("/manual-404", || async {
+                        (StatusCode::NOT_FOUND, laravel::http::Json(json!({ "custom": true })))
+                    });
+                    route.get("/limited", || async {
+                        Err::<(), _>(laravel::abort(429).with_header("retry-after", "30"))
+                    });
+                    route.post("/invite", invite);
+                    route.get("/disk", disk);
+                });
+            });
+        })
+        .create();
+
+    app.get("/ok")
+        .header("accept", "application/json")
+        .await
+        .assert_ok()
+        .assert_header("content-type", "application/json")
+        .assert_exact_json(json!({ "ok": true }));
+
+    app.get("/manual-404")
+        .header("accept", "application/json")
+        .await
+        .assert_not_found()
+        .assert_header("content-type", "application/json")
+        .assert_exact_json(json!({ "custom": true }));
+
+    app.get("/limited")
+        .header("accept", "application/json")
+        .await
+        .assert_status(429)
+        .assert_header("retry-after", "30")
+        .assert_header("content-type", "application/problem+json")
+        .assert_exact_json(json!({
+            "status": 429,
+            "detail": "Too Many Requests",
+        }));
+
+    app.post("/invite")
+        .header("accept", "application/json")
+        .await
+        .assert_unprocessable()
+        .assert_header("content-type", "application/problem+json")
+        .assert_exact_json(json!({
+            "status": 422,
+            "detail": "That email is already invited.",
+            "errors": {
+                "email": ["That email is already invited."],
+            },
+        }));
+
+    app.get("/disk")
+        .header("accept", "application/json")
+        .await
+        .assert_server_error()
+        .assert_header("content-type", "application/problem+json")
+        .assert_exact_json(json!({
+            "status": 500,
+            "detail": "Server Error",
+        }));
+}
+
+struct FailingSerialize;
+
+impl serde::Serialize for FailingSerialize {
+    fn serialize<S: serde::Serializer>(&self, _serializer: S) -> Result<S::Ok, S::Error> {
+        Err(serde::ser::Error::custom("cannot serialize"))
+    }
+}
+
+#[tokio::test]
+async fn response_with_body_replaces_body_headers_and_propagates_errors() {
+    let app = Application::configure()
+        .replace_env(Env::from_iter([("APP_DEBUG", "false")]))
+        .with_routing(|routing, _| {
+            routing.routes(|route: &mut Router| {
+                route.get("/replaced", || async {
+                    laravel::http::Response::new("original")
+                        .with_status(418)
+                        .with_header("x-keep", "yes")
+                        .with_header("etag", "\"stale\"")
+                        .with_header("content-encoding", "gzip")
+                        .with_body(laravel::http::Json(json!({ "replaced": true })))
+                });
+                route.get("/bad-body", || async {
+                    laravel::http::Response::new("original")
+                        .with_status(404)
+                        .with_body(laravel::http::Json(FailingSerialize))
+                });
+                route.get("/bad-header-first", || async {
+                    laravel::http::Response::new("original")
+                        .with_header("x-bad", "line\nbreak")
+                        .with_body(laravel::http::Json(json!({ "ok": true })))
+                });
+            });
+        })
+        .create();
+
+    app.get("/replaced")
+        .header("accept", "application/json")
+        .await
+        .assert_status(418)
+        .assert_header("x-keep", "yes")
+        .assert_header("content-type", "application/json")
+        .assert_header_missing("etag")
+        .assert_header_missing("content-encoding")
+        .assert_exact_json(json!({ "replaced": true }));
+
+    app.get("/bad-body")
+        .header("accept", "application/json")
+        .await
+        .assert_server_error();
+
+    app.get("/bad-header-first")
+        .header("accept", "application/json")
+        .await
+        .assert_server_error();
+}

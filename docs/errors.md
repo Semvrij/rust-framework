@@ -19,6 +19,7 @@
     - [Ignoring errors by type](#ignoring-errors-by-type)
     - [Rendering errors](#rendering-errors)
     - [Adjusting every error response](#adjusting-every-error-response)
+    - [Formatting JSON error responses](#formatting-json-error-responses)
     - [Keeping input out of old input](#keeping-input-out-of-old-input)
     - [Errors from packages](#errors-from-packages)
     - [Inspecting errors](#inspecting-errors)
@@ -471,6 +472,42 @@ errors.respond(|response, _error, _request| {
     response.with_header("cache-control", "no-store")
 });
 ```
+
+<a name="formatting-json-error-responses"></a>
+### Formatting JSON error responses
+
+If your API requires every error to follow a shared schema (such as RFC 7807 Problem Details), use `respond` with `errors::public_message` and `response.with_body`. Calling `public_message` gives you the client-safe message without developer context or internal failure details outside debug mode, and `with_body` replaces the body while keeping the status code and headers such as `Retry-After`:
+
+```rust
+use laravel::errors;
+use laravel::validation::InvalidInput;
+use serde_json::json;
+
+errors.respond(|response, error, request| {
+    if !request.expects_json() {
+        return response;
+    }
+
+    let status = response.status();
+
+    let mut body = json!({
+        "type": "about:blank",
+        "title": status.canonical_reason().unwrap_or("Error"),
+        "status": status.as_u16(),
+        "detail": errors::public_message(error),
+    });
+
+    if let Some(invalid) = error.downcast_ref::<InvalidInput>() {
+        body["errors"] = json!(invalid);
+    }
+
+    response
+        .with_body(Json(body))
+        .with_header("content-type", "application/problem+json")
+});
+```
+
+To inspect or reformat rendered errors only on specific routes, call `response.error()` inside a route middleware. It returns `Some(&laravel::Error)` when the error handler rendered the response, and `None` for normal responses. Unmatched `404` and `405` requests skip route middleware, so prefer `errors.respond` when you want one format across your entire API.
 
 <a name="keeping-input-out-of-old-input"></a>
 ### Keeping input out of old input

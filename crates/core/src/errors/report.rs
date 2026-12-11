@@ -144,6 +144,36 @@ impl Reporter {
             })
     }
 
+    /// The client-facing message for `error`, using `debug` to decide whether server failures
+    /// expose their message.
+    #[must_use]
+    pub fn public_message(&self, error: &Error, debug: bool) -> String {
+        let (status, cause) = self.status_of(error);
+        Self::public_message_for(error, status, cause, debug)
+    }
+
+    /// The client-facing message for `error`, given the `(status, cause)` already resolved by
+    /// [`status_of`](Self::status_of).
+    #[must_use]
+    pub fn public_message_for(
+        error: &Error,
+        status: StatusCode,
+        cause: Option<&(dyn StdError + 'static)>,
+        debug: bool,
+    ) -> String {
+        use crate::error::ErrorInternals as _;
+
+        // An error raised for the user shows its message, and any other failure doesn't...
+        // Context is for developers, so a client error shows the message of the error that set its status...
+        match (status.is_server_error(), cause) {
+            (true, _) if !debug && error.is_abort() => error.without_context().to_string(),
+            (true, _) if !debug => "Server Error".to_owned(),
+            (true, _) => error.to_string(),
+            (false, Some(cause)) => cause.to_string(),
+            (false, None) => error.without_context().to_string(),
+        }
+    }
+
     pub fn report_with(&self, error: &Error, status: StatusCode, console_rendered: bool) -> bool {
         if !status.is_server_error() || self.is_ignored(error) {
             return false;
