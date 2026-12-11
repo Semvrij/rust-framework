@@ -962,6 +962,114 @@ async fn seen_text_matches_escaped_values_and_a_templates_own_text() {
     assert!(message.contains("not `O'Reilly` after those before it"), "{message}");
 }
 
+fn page(markup: &'static str) -> Application {
+    Application::configure()
+        .replace_env(Env::default())
+        .with_routing(move |routing, _| {
+            routing.routes(move |route| {
+                route.get("/", move || async move { laravel::axum::response::Html(markup) });
+            });
+        })
+        .create()
+}
+
+const TEAM_PAGE: &str = concat!(
+    "<?xml version=\"1.0\"?>\n",
+    "<!DOCTYPE html>\n",
+    "<title>Team</title>\n",
+    "<h1>Taylor\n    <em>Otwell</em></h1>\n",
+    "<p>O&#039;Reilly&nbsp;&amp; Sons</p>\n",
+    "<p>1 < 2 and a <3 b</p>\n",
+    "<!-- Draft > hidden -->\n",
+    "<a title=\"a > b\">Link</a>\n",
+    "<p>&lt;b&gt;bold&lt;/b&gt;</p>\n",
+    "<p>One</p><p>Two</p>\n",
+    "<script>let total = 1;</script>\n",
+);
+
+#[tokio::test]
+async fn seen_text_ignores_tags_and_reads_references_and_whitespace_as_a_browser_shows_them() {
+    let response = page(TEAM_PAGE).get("/").await;
+
+    response
+        .assert_see_text("Taylor Otwell")
+        .assert_see_text("Taylor   Otwell")
+        .assert_see_text("O'Reilly & Sons")
+        .assert_see_text("1 < 2 and a <3 b")
+        .assert_see_text("Link")
+        .assert_see_text("<b>bold</b>")
+        .assert_see_text("OneTwo")
+        .assert_see_text("Team")
+        .assert_see_text("let total = 1;")
+        .assert_see_text("");
+
+    let missing = failure(|| {
+        response.assert_see_text("Taylor Swift");
+    });
+    assert!(
+        missing.starts_with("expected the response to contain the text `Taylor Swift`\n\n200 OK"),
+        "{missing}"
+    );
+    let joined = failure(|| {
+        response.assert_see_text("One Two");
+    });
+    assert!(joined.contains("the text `One Two`"), "{joined}");
+}
+
+#[tokio::test]
+async fn unseen_text_is_text_the_body_doesnt_show() {
+    let response = page(TEAM_PAGE).get("/").await;
+
+    response
+        .assert_dont_see_text("Taylor Swift")
+        .assert_dont_see_text("Draft")
+        .assert_dont_see_text("hidden")
+        .assert_dont_see_text("DOCTYPE")
+        .assert_dont_see_text("xml version")
+        .assert_dont_see_text("a > b")
+        .assert_dont_see_text("b\">")
+        .assert_dont_see_text("<em>")
+        .assert_dont_see_text(" ");
+
+    let shown = failure(|| {
+        response.assert_dont_see_text("Taylor Otwell");
+    });
+    assert!(
+        shown.starts_with("expected the response not to contain the text `Taylor Otwell`\n\n200 OK"),
+        "{shown}"
+    );
+
+    page("<p>Shown</p><!-- never closed <p>Hidden</p>")
+        .get("/")
+        .await
+        .assert_see_text("Shown")
+        .assert_dont_see_text("Hidden");
+    page("<p>Shown</p><a title=\"never closed>Hidden</a>")
+        .get("/")
+        .await
+        .assert_see_text("Shown")
+        .assert_dont_see_text("Hidden");
+}
+
+#[tokio::test]
+async fn text_seen_in_order_is_sought_after_the_text_before_it() {
+    let response = page(TEAM_PAGE).get("/").await;
+
+    response.assert_see_text_in_order(&["Taylor Otwell", "", "O'Reilly", "Link"]);
+
+    let out_of_order = failure(|| {
+        response.assert_see_text_in_order(&["Link", "Taylor Otwell"]);
+    });
+    assert!(
+        out_of_order.contains("not `Taylor Otwell` after those before it"),
+        "{out_of_order}"
+    );
+    let once = failure(|| {
+        response.assert_see_text_in_order(&["Taylor", "Taylor"]);
+    });
+    assert!(once.contains("not `Taylor` after those before it"), "{once}");
+}
+
 #[track_caller]
 fn assert_failed_at(message: &str, reason: &str, line: u32) {
     assert!(message.contains(reason), "{message}");
