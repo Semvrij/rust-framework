@@ -1021,3 +1021,96 @@ async fn column_conditions_preserve_tenant_isolation_in_nested_groups(app: Appli
     })
     .await
 }
+
+#[tokio::test]
+async fn fill_structs_fill_json_columns_with_the_values_they_wrap() -> laravel::Result<()> {
+    use std::collections::BTreeMap;
+
+    #[model(table = "fill_json_kits")]
+    struct Kit {
+        id: i64,
+        tags: db::Json<Vec<String>>,
+        specs: db::Json<BTreeMap<String, String>>,
+        notes: Option<db::Json<Vec<String>>>,
+    }
+
+    // A form sends lists and maps as `Vec` and `BTreeMap`, which `each(..)` validates...
+    #[laravel::input(fills = Kit)]
+    #[validate(anyone)]
+    struct StoreKit {
+        #[validate(each(max_length(10)))]
+        tags: Vec<String>,
+        specs: BTreeMap<String, String>,
+        notes: Option<Vec<String>>,
+    }
+
+    let app = laravel::Application::configure()
+        .replace_env(laravel::config::Env::from_iter([("DATABASE_URL", "sqlite::memory:")]))
+        .create();
+
+    app.scope(async || -> laravel::Result<()> {
+        db::default_connection()?
+            .schema()
+            .create("fill_json_kits", |table| {
+                table.id();
+                table.json("tags");
+                table.json("specs");
+                table.json("notes").nullable();
+            })
+            .await?;
+
+        let input = StoreKit {
+            tags: vec!["rope".into(), "knot".into()],
+            specs: BTreeMap::from([("colour".to_owned(), "red".to_owned())]),
+            notes: Some(vec!["dry".into()]),
+        };
+        let kit = create!(Kit { ..input }).await?;
+        assert_eq!(kit.tags, db::Json(vec!["rope".to_owned(), "knot".to_owned()]));
+        assert_eq!(kit.specs.0.get("colour").map(String::as_str), Some("red"));
+        assert_eq!(kit.notes, Some(db::Json(vec!["dry".to_owned()])));
+
+        // Read back as stored...
+        let mut kit = Kit::find(kit.id).await?.expect("the kit");
+        assert_eq!(kit.tags.0, ["rope", "knot"]);
+
+        // Setters accept plain values, references, and `Option`s of either...
+        kit.update()
+            .tags(vec!["chain".to_owned()])
+            .notes(vec!["wet".to_owned()])
+            .await?;
+        assert_eq!(kit.tags.0, ["chain"]);
+        assert_eq!(kit.notes, Some(db::Json(vec!["wet".to_owned()])));
+
+        let borrowed_tags = vec!["belay".to_owned()];
+        let borrowed_notes = Some(vec!["checked".to_owned()]);
+        kit.update().tags(&borrowed_tags).notes(&borrowed_tags).await?;
+        assert_eq!(kit.tags.0, ["belay"]);
+        assert_eq!(kit.notes, Some(db::Json(vec!["belay".to_owned()])));
+
+        kit.update().notes(borrowed_notes.as_ref()).await?;
+        assert_eq!(kit.notes, Some(db::Json(vec!["checked".to_owned()])));
+
+        kit.update().notes(None::<Vec<String>>).await?;
+        let kit = Kit::find(kit.id).await?.expect("the kit");
+        assert_eq!(kit.tags.0, ["belay"]);
+        assert_eq!(kit.notes, None);
+
+        // Values already wrapped in `Json` still fill the column by value or by reference...
+        let wrapped = db::Json(vec!["anchor".to_owned()]);
+        let mut kit = Kit::create()
+            .tags(db::Json(vec!["anchor".to_owned()]))
+            .specs(BTreeMap::new())
+            .notes(Some(&wrapped))
+            .await?;
+        assert_eq!(kit.tags.0, ["anchor"]);
+        assert_eq!(kit.notes, Some(db::Json(vec!["anchor".to_owned()])));
+
+        kit.update().tags(&wrapped).await?;
+        assert_eq!(kit.tags.0, ["anchor"]);
+
+        update!(kit { notes: None }).await?;
+        assert_eq!(kit.notes, None);
+        Ok(())
+    })
+    .await
+}

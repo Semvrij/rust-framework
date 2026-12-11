@@ -259,7 +259,7 @@ pub struct User {
 }
 ```
 
-If you don't need a dedicated struct, fields may also use `Json<Vec<T>>`, `Json<HashMap<K, V>>`, or `serde_json::Value`.
+If you don't need a dedicated struct, fields may also use `Json<Vec<T>>`, `Json<HashMap<K, V>>`, or `serde_json::Value`. You can pass a plain `T` or `&T` to a `Json<T>` column in `create!`, `update!`, and fill structs, so a form's `tags: Vec<String>` validated with `each(..)` fills a `tags: Json<Vec<String>>` column.
 
 To fill a JSON column from a form, mark its struct `#[laravel::input]` instead of deriving `Deserialize`. Each field can then have its own [validation rules](validation.md#nested-objects):
 
