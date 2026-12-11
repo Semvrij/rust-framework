@@ -119,11 +119,18 @@ pub(crate) fn expand_enum(input: DeriveInput) -> syn::Result<TokenStream> {
             }
         }
     };
+    let variants = data.variants.iter().map(|variant| &variant.ident);
+    let list = quote! {
+        impl #implementation ::laravel::Enum for #name #types #constraints {
+            const VARIANTS: &'static [Self] = &[#(Self::#variants),*];
+        }
+    };
     let binding = binding(&name, input.generics, format_ident!("__enum"), format_ident!("Text"));
 
     Ok(quote! {
         ::laravel::__database! { #binding #decode }
         #project
+        #list
     })
 }
 

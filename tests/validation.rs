@@ -1124,6 +1124,21 @@ enum Priority {
     High,
 }
 
+#[test]
+fn enum_lists_its_variants_in_declaration_order() {
+    #[derive(Debug, PartialEq, Deserialize, Serialize, laravel::Enum)]
+    enum Stage {
+        OnHold,
+        Finished,
+        Open,
+    }
+
+    fn variants<E: laravel::Enum>() -> &'static [E] {
+        E::VARIANTS
+    }
+    assert_eq!(variants::<Stage>(), [Stage::OnHold, Stage::Finished, Stage::Open]);
+}
+
 #[laravel::query]
 #[derive(Serialize)]
 struct LenientFilters {
