@@ -13,8 +13,10 @@ use std::any::{Any, type_name};
 use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures_util::future::BoxFuture;
+use jiff::ZonedDateTimeArithmetic;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -538,6 +540,7 @@ pub trait RequestGuard: Send + Sync + 'static {
 pub struct AuthConfig {
     guard: Option<Arc<dyn ErasedGuard>>,
     marks: pages::Marks,
+    remember_for: Option<Duration>,
 }
 
 /// Resolves a guard's provider from the container.
@@ -566,6 +569,22 @@ impl AuthConfig {
             id_column: P::__id_column(),
             verified: verification::verified_of::<P::User>(),
         }));
+        self
+    }
+
+    /// Sets how long the session guard's remember cookie lasts, such as `30.days()`. The default is
+    /// 400 days, the longest that browsers allow. Once the cookie expires, a remembered user whose
+    /// session has ended has to log in again.
+    ///
+    /// ```no_run
+    /// use laravel::time::ToSpan;
+    ///
+    /// laravel::Application::configure().with_auth(|auth, _| {
+    ///     auth.remember_for(30.days());
+    /// });
+    /// ```
+    pub fn remember_for(&mut self, lifetime: impl Into<ZonedDateTimeArithmetic>) -> &mut Self {
+        self.remember_for = Some(crate::clock::exact_duration(lifetime));
         self
     }
 
@@ -618,6 +637,7 @@ impl AuthConfigInternals for AuthConfig {
         let registry = Registry {
             guard: self.guard,
             pages: self.marks.pages,
+            remember_for: self.remember_for,
         };
 
         Ok((registry, problems))
@@ -637,6 +657,7 @@ impl fmt::Debug for AuthConfig {
 pub struct Registry {
     guard: Option<Arc<dyn ErasedGuard>>,
     pub pages: Pages,
+    remember_for: Option<Duration>,
 }
 
 impl fmt::Debug for Registry {

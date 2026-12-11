@@ -194,6 +194,8 @@ struct Stateful<U: Authenticatable> {
     encrypter: Encrypter,
     cookies: Option<QueuedCookies>,
     remembered: Option<Remembered<U::Id>>,
+    /// How long the remember cookie lasts, when the application set it with `remember_for`.
+    remember_for: Option<std::time::Duration>,
 }
 
 /// What a request knows about its user. Once the request learns the user's remember token, it
@@ -350,6 +352,7 @@ impl<U: Authenticatable> Auth<U> {
                     .filter(|cookies| cookies.encrypts(COOKIE))
                     .and_then(|_| crate::cookie::parse(headers).find(|cookie| cookie.name() == COOKIE))
                     .and_then(|cookie| serde_json::from_str(cookie.value()).ok()),
+                remember_for: registry.remember_for,
             }),
             _ if preset.is_some() => None,
             (None, _) => return Err(super::no_session_guard::<U>()),
@@ -726,7 +729,11 @@ impl<U: Authenticatable> Auth<U> {
             token: token.clone(),
             fingerprint: fingerprint(user, state.encrypter.key()),
         })?;
-        cookies.queue(Cookie::new(COOKIE, value).forever());
+        let cookie = Cookie::new(COOKIE, value);
+        cookies.queue(match state.remember_for {
+            Some(lifetime) => cookie.max_age(lifetime),
+            None => cookie.forever(),
+        });
         self.current().remember_token = Some(token);
 
         Ok(())
@@ -780,8 +787,8 @@ impl<U: Authenticatable> fmt::Debug for PendingLogin<'_, U> {
 
 impl<U: Authenticatable> PendingLogin<'_, U> {
     /// Sets whether to also remember the user with a cookie, so they stay logged in after the
-    /// session ends. With `true`, the encrypted `remember_web` cookie lasts 400 days and holds the
-    /// user's remember token. `false` is the default.
+    /// session ends. With `true`, the encrypted `remember_web` cookie lasts 400 days, or as long as
+    /// `AuthConfig::remember_for` sets, and holds the user's remember token. `false` is the default.
     pub fn remember(mut self, remember: bool) -> Self {
         self.remember = remember;
         self
@@ -818,8 +825,8 @@ impl<U: Authenticatable> fmt::Debug for PendingAttempt<'_, U> {
 
 impl<U: Authenticatable> PendingAttempt<'_, U> {
     /// Sets whether to also remember the user with a cookie, so they stay logged in after the
-    /// session ends. With `true`, the encrypted `remember_web` cookie lasts 400 days and holds the
-    /// user's remember token. `false` is the default.
+    /// session ends. With `true`, the encrypted `remember_web` cookie lasts 400 days, or as long as
+    /// `AuthConfig::remember_for` sets, and holds the user's remember token. `false` is the default.
     pub fn remember(mut self, remember: bool) -> Self {
         self.remember = remember;
         self

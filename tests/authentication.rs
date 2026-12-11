@@ -739,6 +739,29 @@ async fn users_are_guests_once_their_session_and_remember_cookies_expire() {
 }
 
 #[tokio::test]
+async fn the_guard_can_remember_users_for_less_than_400_days() {
+    let users = Arc::new(Users::default());
+    let app = configure(&users)
+        .with_auth(|auth, _| {
+            auth.remember_for(14.days());
+        })
+        .create();
+    let password = app.scope(async || hash::make("secret-password").await).await.unwrap();
+    users.add("taylor@example.com", Some(password));
+    app.freeze_time();
+    let remembered = log_in(&app, "secret-password", true).await;
+
+    app.travel(13.days());
+    app.get("/dashboard").with_cookies_from(&remembered).await.assert_ok();
+
+    app.travel(2.days());
+    app.get("/dashboard")
+        .with_cookies_from(&remembered)
+        .await
+        .assert_redirect_to("http://localhost/login");
+}
+
+#[tokio::test]
 async fn logging_out_forgets_the_user_and_their_other_remember_cookies() {
     let (app, _) = with_taylor().await;
     let laptop = log_in(&app, "secret-password", true).await;

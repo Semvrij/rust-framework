@@ -210,6 +210,17 @@ auth.attempt(&form.email, &form.password)
 
 A remembered user receives an encrypted cookie that lasts 400 days. After their session expires, the cookie signs them back in automatically on their next visit.
 
+To remember users for less time, set the cookie's lifetime when you register the guard:
+
+```rust
+use laravel::time::ToSpan;
+
+Application::configure()
+    .with_auth(|auth, _| {
+        auth.session::<model::Users<User>>().remember_for(30.days());
+    })
+```
+
 <a name="logging-in-a-user-you-already-have"></a>
 ### Logging in a user you already have
 
