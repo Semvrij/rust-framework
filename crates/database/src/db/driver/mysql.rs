@@ -33,6 +33,13 @@ impl MySqlConn {
     pub(crate) async fn connect(options: &MySqlOptions, deadline: tokio::time::Instant) -> Result<Self, DatabaseError> {
         crate::tls::install_crypto_provider();
 
+        if options.enable_cleartext_plugin && matches!(options.ssl_mode, SslMode::Disable | SslMode::Prefer) {
+            return Err(DatabaseError::Tls(
+                "`enable_cleartext_plugin` requires `SslMode::Require`, `SslMode::VerifyCa`, or `SslMode::VerifyFull`"
+                    .into(),
+            ));
+        }
+
         if deadline
             .saturating_duration_since(tokio::time::Instant::now())
             .is_zero()
@@ -368,6 +375,9 @@ fn build_opts(options: &MySqlOptions, ssl: Option<SslOpts>) -> OptsBuilder {
 
     if let Some(ssl) = ssl {
         builder = builder.ssl_opts(ssl);
+        if options.enable_cleartext_plugin {
+            builder = builder.enable_cleartext_plugin(true);
+        }
     }
 
     builder
@@ -907,5 +917,26 @@ mod tests {
 
         let plain: [Value<'static>; 2] = [Value::Text(Some(Cow::Borrowed("a"))), Value::BigInteger(Some(1))];
         assert!(matches!(rewrite_vector_placeholders(sql2, &plain), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn cleartext_plugin_is_enabled_only_when_requested_with_tls() {
+        let mut options = MySqlOptions::new().ssl_mode(SslMode::VerifyFull);
+        let ssl = build_ssl_opts(&options, SslMode::VerifyFull).unwrap();
+        assert!(!mysql_async::Opts::from(build_opts(&options, Some(ssl.clone()))).enable_cleartext_plugin());
+
+        options.enable_cleartext_plugin = true;
+        assert!(mysql_async::Opts::from(build_opts(&options, Some(ssl))).enable_cleartext_plugin());
+        assert!(!mysql_async::Opts::from(build_opts(&options, None)).enable_cleartext_plugin());
+    }
+
+    #[tokio::test]
+    async fn connect_refuses_cleartext_plugin_without_required_tls() {
+        for mode in [SslMode::Disable, SslMode::Prefer] {
+            let options = MySqlOptions::new().ssl_mode(mode).enable_cleartext_plugin(true);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+            let error = MySqlConn::connect(&options, deadline).await.err().unwrap();
+            assert!(matches!(error, DatabaseError::Tls(_)), "{mode:?}: {error}");
+        }
     }
 }

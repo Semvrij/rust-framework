@@ -9,6 +9,7 @@ use std::time::Duration;
 use crate::Result;
 #[cfg(feature = "database-mysql")]
 use crate::config::database::MySqlOptions;
+use crate::config::database::PasswordRequest;
 #[cfg(feature = "database-postgres")]
 use crate::config::database::PostgresOptions;
 use crate::config::database::Source;
@@ -85,6 +86,11 @@ impl DriverOptions {
                     Source::Url(url) => parse_mysql_url(url)?,
                     _ => unreachable!(),
                 };
+                if options.enable_cleartext_plugin && matches!(options.ssl_mode, SslMode::Disable | SslMode::Prefer) {
+                    return Err(crate::error::fail(
+                        "`enable_cleartext_plugin` requires TLS (`ssl-mode=require`, `verify-ca`, or `verify-full`)",
+                    ));
+                }
                 if let Some(address) = host {
                     apply_host_override(address, &mut options.host, &mut options.port, &mut options.socket)?;
                 }
@@ -135,6 +141,40 @@ impl DriverOptions {
                 | (Driver::Sqlite, Driver::Sqlite)
                 | (Driver::MySql | Driver::MariaDb, Driver::MySql | Driver::MariaDb)
         )
+    }
+
+    /// The server and user the connection logs in to, and its password, which a password provider
+    /// replaces. SQLite connections don't log in.
+    pub(crate) fn login(&mut self) -> Option<(PasswordRequest, &mut Option<String>)> {
+        #[cfg(any(feature = "database-postgres", feature = "database-mysql"))]
+        let login = |host: &str, port: u16, socket: Option<&Path>, username: &str| match socket {
+            Some(socket) => PasswordRequest::new(socket.display().to_string(), port, username),
+            None => PasswordRequest::new(host, port, username),
+        };
+        match self {
+            #[cfg(feature = "database-postgres")]
+            Self::Postgres(options) => Some((
+                login(
+                    &options.host,
+                    options.port,
+                    options.socket.as_deref(),
+                    &options.username,
+                ),
+                &mut options.password,
+            )),
+            #[cfg(feature = "database-mysql")]
+            Self::MySql { options, .. } => Some((
+                login(
+                    &options.host,
+                    options.port,
+                    options.socket.as_deref(),
+                    &options.username,
+                ),
+                &mut options.password,
+            )),
+            #[cfg(feature = "database-sqlite")]
+            Self::Sqlite(_) => None,
+        }
     }
 
     /// The `host:port` or Unix socket path for error diagnostics (never includes credentials).
@@ -341,6 +381,17 @@ pub(crate) fn parse_mysql_url(raw: &str) -> Result<MySqlOptions> {
                     .parse()
                     .map_err(|_| crate::error::fail(format!("invalid `statement_cache_capacity` value `{value}`")))?;
             }
+            "enable_cleartext_plugin" | "enable-cleartext-plugin" => {
+                options.enable_cleartext_plugin = match value.to_ascii_lowercase().as_str() {
+                    "1" | "true" | "on" | "yes" => true,
+                    "0" | "false" | "off" | "no" => false,
+                    _ => {
+                        return Err(crate::error::fail(format!(
+                            "unknown value {value:?} for `enable_cleartext_plugin`"
+                        )));
+                    }
+                };
+            }
             _ => {}
         }
     }
@@ -481,5 +532,53 @@ mod tests {
             parse_postgres_url("postgres://app@db/app?sslrootcert=system&sslrootcert=/etc/ssl/ca.pem").unwrap();
         assert_eq!(overridden.ssl_mode, SslMode::Prefer);
         assert_eq!(overridden.ssl_root_cert, Some(PathBuf::from("/etc/ssl/ca.pem")));
+    }
+}
+
+#[cfg(all(test, feature = "database-mysql"))]
+mod mysql_tests {
+    use super::*;
+
+    #[test]
+    fn mysql_enable_cleartext_plugin_parses_from_url_and_requires_tls() {
+        for url in [
+            "mysql://app@db/app?ssl-mode=required&enable_cleartext_plugin=true",
+            "mysql://app@db/app?ssl-mode=verify_ca&enable-cleartext-plugin=1",
+            "mariadb://app@db/app?ssl-mode=verify_identity&enable_cleartext_plugin=yes",
+        ] {
+            let DriverOptions::MySql { options, .. } =
+                DriverOptions::resolve(&Source::Url(url.into()), Path::new(""), None).unwrap()
+            else {
+                panic!("expected MySQL options for {url}");
+            };
+            assert!(options.enable_cleartext_plugin, "{url}");
+        }
+
+        let disabled = parse_mysql_url("mysql://app@db/app?enable_cleartext_plugin=false").unwrap();
+        assert!(!disabled.enable_cleartext_plugin);
+
+        assert!(parse_mysql_url("mysql://app@db/app?enable_cleartext_plugin=maybe").is_err());
+
+        for url in [
+            "mysql://app@db/app?enable_cleartext_plugin=true",
+            "mysql://app@db/app?ssl-mode=disabled&enable_cleartext_plugin=true",
+            "mysql://app@db/app?ssl-mode=preferred&enable_cleartext_plugin=true",
+        ] {
+            let error = DriverOptions::resolve(&Source::Url(url.into()), Path::new(""), None).unwrap_err();
+            assert!(error.to_string().contains("enable_cleartext_plugin"), "{url}: {error}");
+        }
+
+        let typed = MySqlOptions::new().enable_cleartext_plugin(true);
+        assert!(DriverOptions::resolve(&Source::MySql(typed), Path::new(""), None).is_err());
+
+        let typed_tls = MySqlOptions::new()
+            .ssl_mode(SslMode::VerifyFull)
+            .enable_cleartext_plugin(true);
+        let DriverOptions::MySql { options, .. } =
+            DriverOptions::resolve(&Source::MySql(typed_tls), Path::new(""), None).unwrap()
+        else {
+            panic!("expected MySQL options");
+        };
+        assert!(options.enable_cleartext_plugin);
     }
 }

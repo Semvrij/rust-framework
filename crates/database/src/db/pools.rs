@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime};
 use futures_util::future::join_all;
 use tokio::sync::{Notify, OnceCell, OwnedSemaphorePermit, Semaphore};
 
-use crate::config::database::{ConnectionConfig, Endpoint, Host as EndpointHost, Source};
+use crate::config::database::{ConnectionConfig, Endpoint, Host as EndpointHost, PasswordProvider, Source};
 use crate::db::{Driver, SqlStr};
 use crate::error::ErrorInternals as _;
 use crate::{Error, Result};
@@ -74,6 +74,7 @@ struct PoolState {
 /// A single-host connection pool managing [`DriverConn`] instances directly.
 pub(crate) struct Pool {
     options: DriverOptions,
+    password_provider: Option<PasswordProvider>,
     init_sql: Arc<Vec<SqlStr>>,
     acquire_timeout: Duration,
     idle_timeout: Option<Duration>,
@@ -89,8 +90,10 @@ pub(crate) struct Pool {
 }
 
 impl Pool {
+    #[expect(clippy::too_many_arguments, reason = "only `lazy_pools` and the tests build pools")]
     fn new(
         options: DriverOptions,
+        password_provider: Option<PasswordProvider>,
         init_sql: Arc<Vec<SqlStr>>,
         max_connections: u32,
         acquire_timeout: Duration,
@@ -106,6 +109,7 @@ impl Pool {
         let sqlite_in_memory = false;
         let pool = Arc::new(Self {
             options,
+            password_provider,
             init_sql,
             acquire_timeout,
             idle_timeout,
@@ -338,7 +342,8 @@ impl Pool {
             return Ok(self.checkout(entry.conn, entry.created_at, permit));
         }
 
-        let mut conn = DriverConn::connect(&self.options, deadline).await?;
+        let options = self.connect_options(deadline).await?;
+        let mut conn = DriverConn::connect(&options, deadline).await?;
         let setup = tokio::time::timeout_at(deadline, async {
             for statement in self.init_sql.iter() {
                 conn.execute_simple(statement.as_str()).await?;
@@ -370,6 +375,28 @@ impl Pool {
         }
 
         Ok(self.checkout(conn, Moment::now(), permit))
+    }
+
+    /// The options a new physical connection connects with, with the provider's password when
+    /// the connection has one.
+    async fn connect_options(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> std::result::Result<Cow<'_, DriverOptions>, DatabaseError> {
+        let Some(provider) = &self.password_provider else {
+            return Ok(Cow::Borrowed(&self.options));
+        };
+        let mut options = self.options.clone();
+        let Some((request, password)) = options.login() else {
+            return Ok(Cow::Borrowed(&self.options));
+        };
+        let provided = tokio::time::timeout_at(deadline, provider.password(request))
+            .await
+            .map_err(|_| DatabaseError::PoolTimedOut)?
+            .map_err(DatabaseError::Password)?;
+        *password = Some(provided);
+
+        Ok(Cow::Owned(options))
     }
 
     fn checkout(self: &Arc<Self>, conn: DriverConn, created_at: Moment, permit: OwnedSemaphorePermit) -> Lease {
@@ -820,6 +847,13 @@ fn lazy_pools(entry: &Entry, endpoint: Option<&Endpoint>, mode: &Mode) -> Result
         )));
     }
 
+    if config.password_provider.is_some() && expected == Driver::Sqlite {
+        return Err(crate::error::fail(format!(
+            "database `{}` has a password provider, but SQLite connections don't log in with a password",
+            entry.name
+        )));
+    }
+
     let statements = Arc::new(config.init_sql.clone());
     targets
         .into_iter()
@@ -834,6 +868,7 @@ fn lazy_pools(entry: &Entry, endpoint: Option<&Endpoint>, mode: &Mode) -> Result
             let pool = match mode {
                 Mode::Configured => Pool::new(
                     options,
+                    config.password_provider.clone(),
                     Arc::clone(&statements),
                     config.max_connections,
                     *config.acquire_timeout,
@@ -843,6 +878,7 @@ fn lazy_pools(entry: &Entry, endpoint: Option<&Endpoint>, mode: &Mode) -> Result
                 ),
                 Mode::Test { pinned, .. } => Pool::new(
                     options,
+                    config.password_provider.clone(),
                     Arc::clone(&statements),
                     1,
                     (*config.acquire_timeout).min(TEST_ACQUIRE_TIMEOUT),
@@ -1012,6 +1048,7 @@ mod tests {
 
             let mut pool = Pool::new(
                 DriverOptions::Postgres(pg),
+                None,
                 Arc::new(init_sql),
                 2,
                 acquire_timeout,
@@ -1022,6 +1059,71 @@ mod tests {
             Arc::get_mut(&mut pool).unwrap().ping_idle_after = ping_idle_after;
             Arc::get_mut(&mut pool).unwrap().ping_timeout = ping_timeout;
             pool
+        }
+
+        fn provided_pool(port: u16, acquire_timeout: Duration, provider: PasswordProvider) -> Arc<Pool> {
+            let mut pg = PostgresOptions::new();
+            pg.host = "127.0.0.1".into();
+            pg.port = port;
+            pg.ssl_mode = SslMode::Disable;
+
+            Pool::new(
+                DriverOptions::Postgres(pg),
+                Some(provider),
+                Arc::new(Vec::new()),
+                2,
+                acquire_timeout,
+                None,
+                None,
+                false,
+            )
+        }
+
+        #[tokio::test]
+        async fn a_failed_password_provider_fails_the_acquire_without_connecting() {
+            #[derive(Debug, thiserror::Error)]
+            #[error("the token service is down")]
+            struct TokenServiceDown;
+
+            let (port, connections, server) = spawn_pg_server(Behavior::StallAfterQuery(usize::MAX)).await;
+            let provider = PasswordProvider::new(|_| async { Err(crate::Error::from(TokenServiceDown)) });
+            let pool = provided_pool(port, Duration::from_secs(5), provider);
+
+            let result = pool.acquire(tokio::time::Instant::now() + pool.acquire_timeout).await;
+            let Err(error @ DatabaseError::Password(_)) = result else {
+                panic!("expected the provider's error, got {result:?}");
+            };
+            assert!(error.to_string().contains("the token service is down"), "{error}");
+            let DatabaseError::Password(ref provider_error) = error else {
+                unreachable!();
+            };
+            assert!(provider_error.is::<TokenServiceDown>());
+            let wrapped = crate::Error::wrap(error, "couldn't acquire a connection");
+            assert!(wrapped.chain().any(|cause| cause.is::<TokenServiceDown>()));
+            assert_eq!(connections.load(Ordering::Acquire), 0);
+
+            pool.close().await;
+            server.abort();
+        }
+
+        #[tokio::test]
+        async fn a_stalled_password_provider_stops_at_the_acquire_deadline() {
+            let (port, connections, server) = spawn_pg_server(Behavior::StallAfterQuery(usize::MAX)).await;
+            let provider = PasswordProvider::new(|_| std::future::pending());
+            let pool = provided_pool(port, Duration::from_millis(150), provider);
+
+            let started = Instant::now();
+            let result = pool.acquire(tokio::time::Instant::now() + pool.acquire_timeout).await;
+            assert!(matches!(result, Err(DatabaseError::PoolTimedOut)), "got {result:?}");
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "the provider held the acquire for {:?} past its 150ms deadline",
+                started.elapsed()
+            );
+            assert_eq!(connections.load(Ordering::Acquire), 0);
+
+            pool.close().await;
+            server.abort();
         }
 
         #[tokio::test]
