@@ -1,6 +1,7 @@
 use std::fmt;
 use std::ops::Deref;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, UNIX_EPOCH};
 
 use axum::extract::FromRequestParts;
 use futures_util::future::BoxFuture;
@@ -28,6 +29,9 @@ const FAILED: &str = "These credentials do not match our records.";
 
 /// The session guard's remember cookie.
 const COOKIE: &str = "remember_web";
+
+/// How long a remember cookie lasts by default: 400 days, the longest that browsers allow.
+pub(super) const DEFAULT_REMEMBER_LIFETIME: Duration = Duration::from_secs(400 * 24 * 60 * 60);
 
 /// The session guard's settings for user type `U`: how to resolve its user provider and, when `U`
 /// derives `MustVerifyEmail`, how to tell whether a user has verified their email.
@@ -194,8 +198,7 @@ struct Stateful<U: Authenticatable> {
     encrypter: Encrypter,
     cookies: Option<QueuedCookies>,
     remembered: Option<Remembered<U::Id>>,
-    /// How long the remember cookie lasts, when the application set it with `remember_for`.
-    remember_for: Option<std::time::Duration>,
+    remember_for: Duration,
 }
 
 /// What a request knows about its user. Once the request learns the user's remember token, it
@@ -233,6 +236,13 @@ struct Remembered<Id> {
     id: Id,
     token: String,
     fingerprint: String,
+    expires: u64,
+}
+
+impl<Id> Remembered<Id> {
+    fn is_expired(&self) -> bool {
+        self.expires <= now()
+    }
 }
 
 impl<U: Authenticatable> Clone for Auth<U> {
@@ -672,6 +682,11 @@ impl<U: Authenticatable> Auth<U> {
             return Ok(None);
         };
 
+        if remembered.is_expired() {
+            self.forget_remember_cookie(state);
+            return Ok(None);
+        }
+
         let user = state.provider.find(&remembered.id).await?.filter(|user| {
             user.remember_token()
                 .is_some_and(|token| bool::from(token.as_bytes().ct_eq(remembered.token.as_bytes())))
@@ -715,7 +730,11 @@ impl<U: Authenticatable> Auth<U> {
         state
             .remembered
             .as_ref()
-            .filter(|remembered| remembered.id == user.auth_id() && user.remember_token() == Some(&remembered.token))
+            .filter(|remembered| {
+                !remembered.is_expired()
+                    && remembered.id == user.auth_id()
+                    && user.remember_token() == Some(&remembered.token)
+            })
             .map(|remembered| remembered.token.clone())
     }
 
@@ -728,12 +747,9 @@ impl<U: Authenticatable> Auth<U> {
             id: user.auth_id(),
             token: token.clone(),
             fingerprint: fingerprint(user, state.encrypter.key()),
+            expires: now().saturating_add(state.remember_for.as_secs()),
         })?;
-        let cookie = Cookie::new(COOKIE, value);
-        cookies.queue(match state.remember_for {
-            Some(lifetime) => cookie.max_age(lifetime),
-            None => cookie.forever(),
-        });
+        cookies.queue(Cookie::new(COOKIE, value).max_age(state.remember_for));
         self.current().remember_token = Some(token);
 
         Ok(())
@@ -788,7 +804,8 @@ impl<U: Authenticatable> fmt::Debug for PendingLogin<'_, U> {
 impl<U: Authenticatable> PendingLogin<'_, U> {
     /// Sets whether to also remember the user with a cookie, so they stay logged in after the
     /// session ends. With `true`, the encrypted `remember_web` cookie lasts 400 days, or as long as
-    /// `AuthConfig::remember_for` sets, and holds the user's remember token. `false` is the default.
+    /// [`AuthConfig::remember_for`](super::AuthConfig::remember_for) sets, and holds the user's
+    /// remember token. `false` is the default.
     pub fn remember(mut self, remember: bool) -> Self {
         self.remember = remember;
         self
@@ -826,7 +843,8 @@ impl<U: Authenticatable> fmt::Debug for PendingAttempt<'_, U> {
 impl<U: Authenticatable> PendingAttempt<'_, U> {
     /// Sets whether to also remember the user with a cookie, so they stay logged in after the
     /// session ends. With `true`, the encrypted `remember_web` cookie lasts 400 days, or as long as
-    /// `AuthConfig::remember_for` sets, and holds the user's remember token. `false` is the default.
+    /// [`AuthConfig::remember_for`](super::AuthConfig::remember_for) sets, and holds the user's
+    /// remember token. `false` is the default.
     pub fn remember(mut self, remember: bool) -> Self {
         self.remember = remember;
         self
@@ -853,6 +871,13 @@ fn fingerprint_matches<U: Authenticatable>(state: &Stateful<U>, user: &U, finger
 
 fn password_hash<U: Authenticatable>(user: &U) -> &[u8] {
     user.auth_password().map_or("", |hash| hash.as_str()).as_bytes()
+}
+
+fn now() -> u64 {
+    crate::clock::system_now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
 /// Converts an [`Authenticated`] user into mail recipients through the user type's own

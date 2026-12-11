@@ -573,8 +573,9 @@ impl AuthConfig {
     }
 
     /// Sets how long the session guard's remember cookie lasts, such as `30.days()`. The default is
-    /// 400 days, the longest that browsers allow. Once the cookie expires, a remembered user whose
-    /// session has ended has to log in again.
+    /// 400 days, the longest that browsers allow. Once the lifetime passes, the cookie expires and
+    /// the guard no longer accepts it, so a remembered user whose session has ended has to log in
+    /// again.
     ///
     /// ```no_run
     /// use laravel::time::ToSpan;
@@ -583,8 +584,18 @@ impl AuthConfig {
     ///     auth.remember_for(30.days());
     /// });
     /// ```
+    ///
+    /// # Panics
+    ///
+    /// Panics when `lifetime` is shorter than one second.
+    #[track_caller]
     pub fn remember_for(&mut self, lifetime: impl Into<ZonedDateTimeArithmetic>) -> &mut Self {
-        self.remember_for = Some(crate::clock::exact_duration(lifetime));
+        let lifetime = crate::clock::exact_duration(lifetime);
+        assert!(
+            lifetime.as_secs() > 0,
+            "the remember cookie's lifetime must be at least a second"
+        );
+        self.remember_for = Some(lifetime);
         self
     }
 
@@ -637,7 +648,7 @@ impl AuthConfigInternals for AuthConfig {
         let registry = Registry {
             guard: self.guard,
             pages: self.marks.pages,
-            remember_for: self.remember_for,
+            remember_for: self.remember_for.unwrap_or(guard::DEFAULT_REMEMBER_LIFETIME),
         };
 
         Ok((registry, problems))
@@ -649,6 +660,7 @@ impl fmt::Debug for AuthConfig {
         f.debug_struct("AuthConfig")
             .field("session", &self.guard.as_ref().map(|guard| guard.user_type()))
             .field("pages", &self.marks.pages)
+            .field("remember_for", &self.remember_for)
             .finish()
     }
 }
@@ -657,7 +669,7 @@ impl fmt::Debug for AuthConfig {
 pub struct Registry {
     guard: Option<Arc<dyn ErasedGuard>>,
     pub pages: Pages,
-    remember_for: Option<Duration>,
+    remember_for: Duration,
 }
 
 impl fmt::Debug for Registry {

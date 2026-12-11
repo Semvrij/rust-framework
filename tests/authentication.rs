@@ -750,15 +750,60 @@ async fn the_guard_can_remember_users_for_less_than_400_days() {
     users.add("taylor@example.com", Some(password));
     app.freeze_time();
     let remembered = log_in(&app, "secret-password", true).await;
+    let raw_cookie = remembered.cookie("remember_web").expect("a remember cookie");
 
     app.travel(13.days());
     app.get("/dashboard").with_cookies_from(&remembered).await.assert_ok();
+    app.get("/dashboard")
+        .cookie("remember_web", &raw_cookie)
+        .await
+        .assert_ok();
 
     app.travel(2.days());
     app.get("/dashboard")
         .with_cookies_from(&remembered)
         .await
         .assert_redirect_to("http://localhost/login");
+    // Even replaying the cookie directly stops working once its configured lifetime passes...
+    app.get("/dashboard")
+        .cookie("remember_web", &raw_cookie)
+        .await
+        .assert_redirect_to("http://localhost/login")
+        .assert_cookie_expired("remember_web");
+
+    // Updating a password while remembered keeps the configured 14-day lifetime...
+    let fresh = log_in(&app, "secret-password", true).await;
+    let changed = app
+        .post("/password")
+        .with_cookies_from(&fresh)
+        .form(json!({ "current_password": "secret-password", "password": "new-password" }))
+        .await;
+    changed.assert_redirect().assert_session_missing("errors");
+    let refreshed = changed.cookie("remember_web").expect("a refreshed remember cookie");
+
+    app.travel(13.days());
+    app.get("/dashboard")
+        .cookie("remember_web", &refreshed)
+        .await
+        .assert_ok();
+
+    app.travel(2.days());
+    app.get("/dashboard")
+        .cookie("remember_web", &refreshed)
+        .await
+        .assert_redirect_to("http://localhost/login")
+        .assert_cookie_expired("remember_web");
+}
+
+#[test]
+#[should_panic(expected = "the remember cookie's lifetime must be at least a second")]
+fn remember_for_rejects_lifetimes_shorter_than_a_second() {
+    let users = Arc::new(Users::default());
+    let _ = configure(&users)
+        .with_auth(|auth, _| {
+            auth.remember_for(0.seconds());
+        })
+        .create();
 }
 
 #[tokio::test]
