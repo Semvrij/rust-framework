@@ -78,7 +78,7 @@ impl HandlerId {
 )]
 pub trait Handler<T>: Clone + Send + Sync + 'static {
     #[doc(hidden)]
-    fn into_method_router(self, filter: MethodFilter) -> MethodRouter;
+    fn into_method_router(self, filter: MethodFilter) -> (MethodRouter, Arc<[TypeId]>);
 }
 
 type ErasedFuture = Pin<Box<dyn Future<Output = Response> + Send>>;
@@ -120,13 +120,16 @@ where
     F: FnOnce() -> Fut + Clone + Send + Sync + 'static,
     Fut: Future<Output: IntoResponse> + Send,
 {
-    fn into_method_router(self, filter: MethodFilter) -> MethodRouter {
-        method_router(
-            filter,
-            Arc::new(move |_request: Request| {
-                let handler = self.clone();
-                Box::pin(async move { handler().await.into_response().into_http() })
-            }),
+    fn into_method_router(self, filter: MethodFilter) -> (MethodRouter, Arc<[TypeId]>) {
+        (
+            method_router(
+                filter,
+                Arc::new(move |_request: Request| {
+                    let handler = self.clone();
+                    Box::pin(async move { handler().await.into_response().into_http() })
+                }),
+            ),
+            Arc::from([]),
         )
     }
 }
@@ -140,19 +143,22 @@ macro_rules! handler {
             $Last: FromRequest<(), M> + Send + 'static,
             M: 'static,
         {
-            fn into_method_router(self, filter: MethodFilter) -> MethodRouter {
-                method_router(
-                    filter,
-                    Arc::new(move |request: Request| {
-                        let handler = self.clone();
-                        Box::pin(async move {
-                            let $last = match $Last::from_request(request, &()).await {
-                                Ok(value) => value,
-                                Err(rejection) => return AxumIntoResponse::into_response(rejection),
-                            };
-                            handler($last).await.into_response().into_http()
-                        })
-                    }),
+            fn into_method_router(self, filter: MethodFilter) -> (MethodRouter, Arc<[TypeId]>) {
+                (
+                    method_router(
+                        filter,
+                        Arc::new(move |request: Request| {
+                            let handler = self.clone();
+                            Box::pin(async move {
+                                let $last = match $Last::from_request(request, &()).await {
+                                    Ok(value) => value,
+                                    Err(rejection) => return AxumIntoResponse::into_response(rejection),
+                                };
+                                handler($last).await.into_response().into_http()
+                            })
+                        }),
+                    ),
+                    Arc::from([TypeId::of::<$Last>()]),
                 )
             }
         }
@@ -166,27 +172,30 @@ macro_rules! handler {
             $Last: FromRequest<(), M> + Send + 'static,
             M: 'static,
         {
-            fn into_method_router(self, filter: MethodFilter) -> MethodRouter {
-                method_router(
-                    filter,
-                    Arc::new(move |request: Request| {
-                        let handler = self.clone();
-                        Box::pin(async move {
-                            let (mut parts, body) = request.into_parts();
-                            $(
-                                let $part = match $Part::from_request_parts(&mut parts, &()).await {
+            fn into_method_router(self, filter: MethodFilter) -> (MethodRouter, Arc<[TypeId]>) {
+                (
+                    method_router(
+                        filter,
+                        Arc::new(move |request: Request| {
+                            let handler = self.clone();
+                            Box::pin(async move {
+                                let (mut parts, body) = request.into_parts();
+                                $(
+                                    let $part = match $Part::from_request_parts(&mut parts, &()).await {
+                                        Ok(value) => value,
+                                        Err(rejection) => return AxumIntoResponse::into_response(rejection),
+                                    };
+                                )+
+                                let request = Request::from_parts(parts, body);
+                                let $last = match $Last::from_request(request, &()).await {
                                     Ok(value) => value,
                                     Err(rejection) => return AxumIntoResponse::into_response(rejection),
                                 };
-                            )+
-                            let request = Request::from_parts(parts, body);
-                            let $last = match $Last::from_request(request, &()).await {
-                                Ok(value) => value,
-                                Err(rejection) => return AxumIntoResponse::into_response(rejection),
-                            };
-                            handler($($part,)+ $last).await.into_response().into_http()
-                        })
-                    }),
+                                handler($($part,)+ $last).await.into_response().into_http()
+                            })
+                        }),
+                    ),
+                    Arc::from([$(TypeId::of::<$Part>(),)+ TypeId::of::<$Last>()]),
                 )
             }
         }

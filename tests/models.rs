@@ -206,6 +206,35 @@ fn app_on(connection: fn() -> ConnectionConfig) -> Application {
                         "/teams/{team}/projects/{project}",
                         |team: Team, project: Project| async move { format!("{}: {}", team.name, project.name) },
                     );
+                    route.get(
+                        "/teams/{team}/blog-posts/{blog_post}",
+                        |team: Team, post: BlogPost| async move { format!("{}: {}", team.name, post.title) },
+                    );
+                    route.get(
+                        "/bound/teams/{team}/blog-posts/{blog_post}",
+                        |laravel::routing::Bound(team): laravel::routing::Bound<Team>, post: BlogPost| async move {
+                            format!("{}: {}", team.name, post.title)
+                        },
+                    );
+                    route.get(
+                        "/result/teams/{team}/blog-posts/{blog_post}",
+                        |team: laravel::Result<Team>, post: BlogPost| async move {
+                            let name = team.map_or_else(|_| String::new(), |team| team.name);
+                            format!("{name}: {}", post.title)
+                        },
+                    );
+                    route.get(
+                        "/plain/{team}/blog-posts/{blog_post}",
+                        |laravel::routing::Params((team, _)): laravel::routing::Params<(String, i64)>,
+                         post: BlogPost| async move { format!("{team}: {}", post.title) },
+                    );
+                    route.get(
+                        "/locales/{locale}/blog-posts/{blog_post}",
+                        |post: BlogPost| async move { post.title },
+                    );
+                    route.get("/users/{user}/only-posts/{blog_post}", |post: BlogPost| async move {
+                        post.title
+                    });
                     route.get("/teams/{team}/tasks/{task}", |request: Request| async move {
                         request.model::<Project>("task").await.map(|task| task.name)
                     });
@@ -222,6 +251,16 @@ fn app_on(connection: fn() -> ConnectionConfig) -> Application {
                         |person: Person, badge: Badge| async move { format!("{}: {}", person.slug, badge.name) },
                     );
                 });
+                route.get(
+                    "/teams/{team}/blog/{blog_post:title}",
+                    |team: Team, post: BlogPost| async move { format!("{}: {}", team.name, post.title) },
+                );
+                route
+                    .get(
+                        "/unscoped/teams/{team}/blog/{blog_post:title}",
+                        |team: Team, post: BlogPost| async move { format!("{}: {}", team.name, post.title) },
+                    )
+                    .without_scoped_bindings();
                 route.get(
                     "/any/teams/{team}/members/{user}",
                     |team: Team, user: User| async move { format!("{}: {}", team.name, user.name) },
@@ -2400,6 +2439,16 @@ async fn a_nested_model_binds_through_the_parents_relationships() -> laravel::Re
             title: "Abigail's post"
         })
         .await?;
+        create!(BlogPost {
+            user_id: 1,
+            title: "launch"
+        })
+        .await?;
+        create!(BlogPost {
+            user_id: 2,
+            title: "abigail"
+        })
+        .await?;
         db::listen({
             let selects = Arc::clone(&selects);
             move |query| {
@@ -2450,6 +2499,37 @@ async fn a_nested_model_binds_through_the_parents_relationships() -> laravel::Re
         .await
         .assert_ok()
         .assert_see("Abigail: Abigail's post");
+
+    for path in [
+        "/teams/1/blog-posts/1",
+        "/bound/teams/1/blog-posts/1",
+        "/result/teams/1/blog-posts/1",
+        "/teams/1/blog/launch",
+    ] {
+        let unrelated = app.get(path).await;
+        unrelated.assert_internal_server_error();
+        let message = unrelated.error().unwrap().to_string();
+        assert!(
+            message.contains("can't scope `{blog_post}` to `{team}`: no relationship connects `BlogPost` to `Team`"),
+            "{path}: {message}"
+        );
+        assert!(message.contains("without_scoped_bindings()"), "{path}: {message}");
+    }
+    app.get("/unscoped/teams/1/blog/launch")
+        .await
+        .assert_ok()
+        .assert_see("Laravel: launch");
+    app.get("/plain/engineering/blog-posts/1")
+        .await
+        .assert_ok()
+        .assert_see("engineering: launch");
+    app.get("/locales/en/blog-posts/1")
+        .await
+        .assert_ok()
+        .assert_see("launch");
+    app.get("/locales/en/blog-posts/999").await.assert_not_found();
+    app.get("/users/1/only-posts/1").await.assert_ok().assert_see("launch");
+    app.get("/users/1/only-posts/2").await.assert_not_found();
 
     let ambiguous = app.get("/teams/1/tasks/1").await;
     ambiguous.assert_internal_server_error();

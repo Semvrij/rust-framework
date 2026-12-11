@@ -989,6 +989,14 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
 
         #(#route_scopes)*
 
+        ::laravel::__inventory::submit! {
+            ::laravel::model::__RouteBinding {
+                parameter: #parameter,
+                model: ::core::stringify!(#name),
+                matches_extractor: ::laravel::model::__matches_extractor::<#name>,
+            }
+        }
+
         impl<S: #send + ::core::marker::Sync> ::laravel::axum::extract::FromRequestParts<S> for #name {
             type Rejection = ::laravel::Error;
 

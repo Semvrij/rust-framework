@@ -486,6 +486,11 @@ mod models {
         pub team: BelongsTo<Team>,
     }
 
+    #[model]
+    pub struct Note {
+        pub id: i64,
+    }
+
     #[derive(Event)]
     #[event(broadcast(private = "teams.{team}.orders.{order}"))]
     struct OrderShipped {
@@ -617,6 +622,9 @@ mod models {
                                 Ok(true)
                             }
                         });
+                        channels.private("teams.{team}.notes.{note}", |_team: Team, _note: Note| async move {
+                            Ok(true)
+                        });
                     });
                 }
             })
@@ -638,8 +646,15 @@ mod models {
                     table.big_integer("total");
                 })
                 .await?;
+            db::default_connection()?
+                .schema()
+                .create("notes", |table| {
+                    table.id();
+                })
+                .await?;
             let laravel = create!(Team { id: 7, slug: "laravel" }).await?;
             let other = create!(Team { id: 8, slug: "other" }).await?;
+            create!(Note { id: 1 }).await?;
             create!(Order {
                 id: 42,
                 team: &laravel,
@@ -668,6 +683,13 @@ mod models {
             .await
             .assert_forbidden();
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // `Note` has no relationship to `Team`, so scoped channel binding fails with a 500 rather
+        // than authorizing an unrelated record...
+        app.post("/broadcasting/auth")
+            .json(json!({"socket_id": "3.97", "channel_name": "private-teams.laravel.notes.1"}))
+            .await
+            .assert_internal_server_error();
 
         Ok(())
     }

@@ -1,4 +1,4 @@
-use std::any::Any;
+use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::panic::Location;
@@ -45,6 +45,7 @@ pub enum Group {
 pub struct CurrentRoute {
     route: Arc<RouteIdentity>,
     pub(crate) params: Vec<(String, String)>,
+    pub(crate) extractors: Option<Arc<[TypeId]>>,
 }
 
 #[derive(Debug)]
@@ -57,6 +58,7 @@ pub(super) struct RouteIdentity {
     head: Option<Arc<Head>>,
     scoped_bindings: ScopedBindings,
     fields: Vec<(String, String)>,
+    extractors: Arc<[TypeId]>,
     location: &'static Location<'static>,
 }
 
@@ -152,6 +154,11 @@ impl CurrentRoute {
             .iter()
             .find(|(parameter, _)| parameter == name)
             .map(|(_, field)| field.as_str())
+    }
+
+    /// The `TypeId`s of the extractors declared on the route's handler.
+    pub(crate) fn extractors(&self) -> &Arc<[TypeId]> {
+        self.extractors.as_ref().unwrap_or(&self.route.extractors)
     }
 }
 
@@ -798,6 +805,7 @@ fn identity(route: &Route) -> Arc<RouteIdentity> {
         head: (!route.head.is_empty()).then(|| Arc::new(route.head.clone())),
         scoped_bindings: route.scoped_bindings,
         fields: super::pattern::fields(&route.uri),
+        extractors: Arc::clone(&route.extractors),
         location: route.location,
     })
 }
@@ -858,6 +866,7 @@ impl<S> tower::Layer<S> for WithCurrentRoute {
             Arc::new(CurrentRoute {
                 route: Arc::clone(&self.route),
                 params: Vec::new(),
+                extractors: None,
             }) as Arc<dyn Any + Send + Sync>
         });
         WithCurrentRouteService {
@@ -969,6 +978,7 @@ pub(super) fn attach_current_route(
                 None => Arc::new(CurrentRoute {
                     route: Arc::clone(&route),
                     params: params.take().unwrap_or_default(),
+                    extractors: None,
                 }),
             };
             request.set_current_route(current);
@@ -989,6 +999,7 @@ pub(super) fn attach_current_route(
         parts.extensions.insert(CurrentRoute {
             route,
             params: params.take().unwrap_or_default(),
+            extractors: None,
         });
     }
     if !limits.is_empty() {

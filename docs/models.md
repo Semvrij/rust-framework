@@ -874,9 +874,9 @@ pub struct Post {
 route.get("/authors/{author}/posts/{post}", posts::show).scope_bindings();
 ```
 
-In this handler, extract `post: Post` and look up the author with `request.model::<User>("author").await?`.
+In this handler, extract `post: Post` and look up the author with `request.model::<User>("author").await?`. If you use a parent parameter name that matches neither the parent model's parameter name nor a `#[belongs_to]` relationship on the child, Laravel cannot match the two models and binds the child without scoping.
 
-If two models share multiple relationships and none matches the parameter names, Laravel responds with a `500` error listing the ambiguous relationships. If no relationship exists between the two models, the child binds without scoping.
+If two bound models share multiple relationships and none matches the parameter names, Laravel responds with a `500` error listing the ambiguous relationships. If the handler binds both models and no relationship exists between them, Laravel also responds with a `500` error instead of binding a record the parent does not own. When the preceding parameter is a plain parameter rather than a bound model, such as `/locales/{locale}/posts/{post}`, the child binds without scoping.
 
 To disable automatic scoping on a route with a custom key, call `without_scoped_bindings` on the route or group:
 
