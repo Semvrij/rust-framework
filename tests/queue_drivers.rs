@@ -679,7 +679,7 @@ mod sqs {
             "the job due in an hour waits for another 15 minutes"
         );
 
-        app.command("queue:clear").await.assert_successful();
+        app.command("queue:clear --force").await.assert_successful();
         assert_eq!(
             count(&client, &url, QueueAttributeName::ApproximateNumberOfMessagesDelayed).await,
             0

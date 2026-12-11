@@ -456,7 +456,7 @@ async fn worker_contract(app: &Application) {
         .assert_error_output_contains("` retried.");
     assert!(failed(app).await.is_empty());
     assert_eq!(rows(app).await, [row("default", 0, 70)], "a retried job starts over");
-    app.command("queue:clear").await.assert_successful();
+    app.command("queue:clear --force").await.assert_successful();
 
     dispatch(app, Flaky { id: 3, failures: 0 }).await;
     dispatch(app, Poll).await;
@@ -1145,12 +1145,35 @@ mod sqlite {
             .assert_exit_code(1)
             .assert_error_output_contains("no failed job has the ID `nonsense`");
 
-        app.command("queue:clear")
+        app.command("queue:clear --force")
             .await
             .assert_successful()
             .assert_error_output_contains("1 job cleared from `database:default`.");
         assert!(rows(&app).await.is_empty());
         app.command("queue:flush").await.assert_successful();
+    }
+
+    #[tokio::test]
+    async fn clearing_in_production_asks_first_unless_forced() {
+        let (_directory, url) = sqlite("queue-clear-production");
+        let app = application_with(url, |config| {
+            config.app.env = laravel::config::app::Environment::Production;
+        })
+        .await;
+        dispatch(&app, Flaky { id: 1, failures: 0 }).await;
+
+        app.command("queue:clear")
+            .expects_confirmation("Are you sure you want to run this command?", false)
+            .await
+            .assert_exit_code(1)
+            .assert_error_output_contains("Command cancelled.");
+        assert_eq!(rows(&app).await.len(), 1);
+
+        app.command("queue:clear --force")
+            .await
+            .assert_successful()
+            .assert_error_output_contains("1 job cleared from `database:default`.");
+        assert!(rows(&app).await.is_empty());
     }
 
     #[tokio::test]

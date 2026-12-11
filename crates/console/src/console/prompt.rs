@@ -889,6 +889,45 @@ impl Console {
         Prompt::new(self, question.into(), ExpectedKind::Confirmation)
     }
 
+    /// Ask for confirmation before running a destructive command in production.
+    ///
+    /// Returns `Ok(true)` immediately when `force` is `true` or the application is not running in
+    /// production. In production without `force`, writes a warning, prompts with a default of
+    /// `false`, prints `"Command cancelled."` if the user declines, and returns whether the command
+    /// should proceed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PromptError::Cancelled`] if the user cancels the prompt with Ctrl+C or Escape, or
+    /// [`PromptError::Io`] if reading from the terminal fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `force` is `false` and the method is called outside the application's context.
+    ///
+    /// ```no_run
+    /// # async fn example(console: &mut laravel::console::Console, force: bool) -> laravel::Result<u8> {
+    /// if !console.confirm_to_proceed(force).await? {
+    ///     return Ok(1);
+    /// }
+    /// # Ok(0) }
+    /// ```
+    pub async fn confirm_to_proceed(&mut self, force: bool) -> Result<bool, PromptError> {
+        if force || !crate::config().app.env.is_production() {
+            return Ok(true);
+        }
+
+        self.warn("The application is in production.");
+        let confirmed = self
+            .confirm("Are you sure you want to run this command?")
+            .default(false)
+            .await?;
+        if !confirmed {
+            self.info("Command cancelled.");
+        }
+        Ok(confirmed)
+    }
+
     /// Ask the user to pick one option from a menu.
     ///
     /// Returns a [`ChoicePrompt`] to set options on and await. A menu of strings returns a
