@@ -188,6 +188,7 @@ fn database(env: &Env) -> Database {
 
     let postgres = ConnectionConfig::new(env.require::<String>("DATABASE_URL"))
         .password_provider(|request| async move {
+            // Retrieve the password from AWS RDS IAM auth, a secrets manager, etc...
             let password = fetch_password(
                 &request.host,
                 request.port,
@@ -204,69 +205,15 @@ fn database(env: &Env) -> Database {
 }
 ```
 
-The provider only runs when a connection opens, so a connection that has logged in keeps working after its password expires. It runs within the connection's `acquire_timeout`, and when it returns an error, acquiring the connection fails with that error. Each reader and writer host gets its own request, so a token that's signed for one host isn't used for another. Schema dumps and loads pass the provider's password to `pg_dump`, `psql`, `mysqldump`, and `mysql` as well. SQLite connections don't have a password and refuse a provider.
+The provider only runs when a connection opens, so a connection that has logged in keeps working after its password expires. The connection's `max_lifetime`, 30 minutes by default, still replaces connections as usual, and each replacement asks for a new password. The provider runs within the connection's `acquire_timeout`, and when it returns an error, acquiring the connection fails with that error. Each reader and writer host gets its own request, so a token that's signed for one host isn't used for another. Schema dumps and loads pass the provider's password to `pg_dump`, `psql`, `mysqldump`, and `mysql` as well. SQLite connections don't have a password and refuse a provider.
 
-For RDS and Aurora, the `aws-sdk-rds` crate signs IAM authentication tokens without a network call. Add `aws-config` and `aws-sdk-rds` to your application, leave the password out of `DATABASE_URL`, and require TLS, which IAM authentication needs:
+For RDS and Aurora IAM authentication, sign tokens inside the provider (for example with `aws-sdk-rds`), leave the password out of `DATABASE_URL`, and require TLS:
 
 ```ini
 DATABASE_URL=postgres://app@my-db.abc123.us-east-1.rds.amazonaws.com/app?sslmode=verify-full&sslrootcert=/etc/ssl/rds-global-bundle.pem
 ```
 
-Then attach a `password_provider` in `src/config/database.rs` that signs a fresh token for each new connection:
-
-```rust
-use std::sync::Arc;
-
-use aws_sdk_rds::auth_token::{AuthTokenGenerator, Config};
-use laravel::config::database::{ConnectionConfig, Database};
-use laravel::config::{self, Env};
-use tokio::sync::OnceCell;
-
-#[config::section]
-fn database(env: &Env) -> Database {
-    let mut database = Database::from_env(env);
-    let aws = Arc::new(OnceCell::new());
-
-    let postgres = ConnectionConfig::new(env.require::<String>("DATABASE_URL"))
-        .password_provider(move |request| {
-            let aws = Arc::clone(&aws);
-
-            async move {
-                let aws = aws
-                    .get_or_init(|| {
-                        aws_config::load_defaults(
-                            aws_config::BehaviorVersion::latest(),
-                        )
-                    })
-                    .await;
-
-                let generator = AuthTokenGenerator::new(
-                    Config::builder()
-                        .hostname(&request.host)
-                        .port(u64::from(request.port))
-                        .username(&request.username)
-                        .build()
-                        .map_err(|error| {
-                            laravel::Error::msg(error.to_string())
-                        })?,
-                );
-
-                let token = generator
-                    .auth_token(aws)
-                    .await
-                    .map_err(|error| laravel::Error::msg(error.to_string()))?;
-
-                Ok(token.as_str().to_owned())
-            }
-        });
-
-    database.add_connection("postgres", postgres).apply_env(env);
-
-    database
-}
-```
-
-The connection's `max_lifetime`, 30 minutes by default, still replaces connections as usual, and each replacement asks for a new token. For MySQL or Aurora MySQL IAM authentication, add `enable_cleartext_plugin=true` to the connection URL alongside a TLS mode that encrypts the connection (`ssl-mode=require`, `verify-ca`, or `verify-full`), or call `.enable_cleartext_plugin(true)` on `MySqlOptions`:
+For MySQL or Aurora MySQL IAM authentication, add `enable_cleartext_plugin=true` to the connection URL alongside a TLS mode that encrypts the connection (`ssl-mode=require`, `verify-ca`, or `verify-full`), or call `.enable_cleartext_plugin(true)` on `MySqlOptions`:
 
 ```ini
 DATABASE_URL=mysql://app@my-db.abc123.us-east-1.rds.amazonaws.com/app?ssl-mode=verify-full&ssl-ca=/etc/ssl/rds-global-bundle.pem&enable_cleartext_plugin=true
