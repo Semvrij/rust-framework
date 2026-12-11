@@ -3,7 +3,7 @@ use std::ops::Deref;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, UNIX_EPOCH};
 
-use axum::extract::FromRequestParts;
+use axum::extract::{FromRequestParts, OptionalFromRequestParts};
 use futures_util::future::BoxFuture;
 use http::request::Parts;
 use serde::{Deserialize, Serialize};
@@ -289,6 +289,8 @@ impl<U: Authenticatable, S: Send + Sync> FromRequestParts<S> for Auth<U> {
 /// The extractor rejects a guest with a [`laravel::Error`](Error) that renders as that response,
 /// so your own extractors can build on it with `?`.
 ///
+/// Extract `Option<Authenticated<U>>` instead to get `None` for a guest.
+///
 /// ```no_run
 /// # mod app {
 /// # use laravel::auth::Authenticatable;
@@ -328,6 +330,14 @@ impl<U: Authenticatable, S: Send + Sync> FromRequestParts<S> for Authenticated<U
         }
 
         Err(super::unauthenticated())
+    }
+}
+
+impl<U: Authenticatable, S: Send + Sync> OptionalFromRequestParts<S> for Authenticated<U> {
+    type Rejection = Error;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Option<Self>> {
+        Ok(Auth::<U>::of(parts).await?.user().await?.map(Self))
     }
 }
 

@@ -312,7 +312,7 @@ pub async fn show(user: Authenticated<User>) -> Page {
 
 If a guest hits the route, Laravel redirects them to the login page (or responds with `401` for JSON requests) before the handler runs, matching the [`Authenticate`](#redirecting-guests) middleware.
 
-For routes accessible to both guests and signed-in users, extract `Auth<User>` and call `auth.user().await?`, which returns `Option<User>`:
+For routes accessible to both guests and signed-in users, extract `Option<Authenticated<User>>`, which is `None` for guests, or extract `Auth<User>` and call `auth.user().await?`, which returns `Option<User>`:
 
 ```rust
 use laravel::auth::Auth;

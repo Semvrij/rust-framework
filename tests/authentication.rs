@@ -264,6 +264,13 @@ async fn me(user: Authenticated<User>) -> String {
     format!("Hello, {}", user.email)
 }
 
+async fn greeting(user: Option<Authenticated<User>>) -> String {
+    match user {
+        Some(user) => format!("Hello, {}", user.email),
+        None => "Hello, guest".to_owned(),
+    }
+}
+
 async fn logged_in(request: Request) -> laravel::Result<String> {
     Ok(request.authenticated().await?.to_string())
 }
@@ -466,6 +473,7 @@ fn configure(users: &Arc<Users>) -> ApplicationBuilder {
                 route.get("/verify-email/{id}/{hash}", verify_email);
                 route.get("/whoami", whoami);
                 route.get("/logged-in", logged_in);
+                route.get("/greeting", greeting);
                 route.post("/logout-and-ask", logout_and_ask);
                 route
                     .middleware(AskForTheUser)
@@ -635,6 +643,19 @@ async fn the_request_auth_and_authenticated_share_one_user_lookup() {
         .assert_ok()
         .assert_see("taylor@example.com taylor@example.com taylor@example.com");
     assert_eq!(users.finds.load(Ordering::SeqCst), finds + 1);
+}
+
+#[tokio::test]
+async fn optional_users_are_none_for_guests() {
+    let (app, _users) = with_taylor().await;
+    app.get("/greeting").await.assert_ok().assert_see("Hello, guest");
+
+    let response = log_in(&app, "secret-password", false).await;
+    app.get("/greeting")
+        .with_cookies_from(&response)
+        .await
+        .assert_ok()
+        .assert_see("Hello, taylor@example.com");
 }
 
 #[cfg(feature = "inertia")]
