@@ -194,7 +194,7 @@ pub(crate) fn render(error: &Error, request: &Request, status: StatusCode) -> Op
     }
 
     if request.expects_json() {
-        let body = json!({ "message": error.to_string(), "errors": invalid });
+        let body = json!({ "message": invalid.to_string(), "errors": invalid });
         return Some((status, axum::Json(body)).into_response());
     }
     if status != StatusCode::UNPROCESSABLE_ENTITY || request.session().is_err() {

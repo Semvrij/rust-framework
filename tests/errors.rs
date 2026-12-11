@@ -374,6 +374,45 @@ async fn invalid_input_of_your_own_is_unprocessable_too() {
 }
 
 #[tokio::test]
+async fn invalid_input_with_context_does_not_leak_developer_context_in_json() {
+    let app = Application::configure()
+        .replace_env(Env::from_iter([("APP_DEBUG", "false")]))
+        .with_routing(|routing, _| {
+            routing.routes(|route: &mut Router| {
+                route.post("/users", |request: Request| async move {
+                    laravel::ErrorContext::context(request.parse::<NewUser>(), "creating user for tenant acme")?;
+                    Ok::<_, laravel::Error>("created")
+                });
+                route.post("/invite", || async {
+                    Err::<&str, _>(
+                        laravel::Error::from(InvalidInput::new().with("email", "That email is already invited."))
+                            .context("inviting member for tenant acme"),
+                    )
+                });
+            });
+        })
+        .create();
+
+    app.post("/users")
+        .json(json!({ "name": "Taylor" }))
+        .await
+        .assert_unprocessable()
+        .assert_exact_json(json!({
+            "message": "The email field is required.",
+            "errors": { "email": ["The email field is required."] },
+        }));
+
+    app.post("/invite")
+        .json(json!({}))
+        .await
+        .assert_unprocessable()
+        .assert_exact_json(json!({
+            "message": "That email is already invited.",
+            "errors": { "email": ["That email is already invited."] },
+        }));
+}
+
+#[tokio::test]
 async fn failures_are_reported() {
     let reported = Arc::default();
 
