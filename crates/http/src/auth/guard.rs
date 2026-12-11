@@ -93,7 +93,10 @@ impl<U: Authenticatable> ErasedGuard for Definition<U> {
 /// either a [`RequestGuard`](super::RequestGuard) that [`Authenticate::via`](super::Authenticate::via)
 /// ran, or [`TestRequest::acting_as`](crate::testing::TestRequest::acting_as).
 #[derive(Clone)]
-pub struct RequestUser<U>(pub(crate) U);
+pub struct RequestUser<U> {
+    pub(crate) user: U,
+    pub(crate) acting_as: bool,
+}
 
 impl<U> fmt::Debug for RequestUser<U> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -112,6 +115,16 @@ pub(crate) struct ErasedRequestUser {
 
 impl<U: Authenticatable> RequestUser<U> {
     pub fn insert(extensions: &mut http::Extensions, user: U) {
+        Self::store(extensions, user, false);
+    }
+
+    /// Stores a user that request guards leave in place, for
+    /// [`TestRequest::acting_as`](crate::testing::TestRequest::acting_as).
+    pub fn acting_as(extensions: &mut http::Extensions, user: U) {
+        Self::store(extensions, user, true);
+    }
+
+    fn store(extensions: &mut http::Extensions, user: U, acting_as: bool) {
         if let Ok(id) = serde_json::to_value(user.auth_id()) {
             extensions.insert(ErasedRequestUser {
                 user_type: std::any::type_name::<U>(),
@@ -119,7 +132,7 @@ impl<U: Authenticatable> RequestUser<U> {
                 password: user.auth_password().cloned(),
             });
         }
-        extensions.insert(Self(user));
+        extensions.insert(Self { user, acting_as });
     }
 }
 
@@ -348,7 +361,7 @@ impl<U: Authenticatable> Auth<U> {
 
         let services = super::services(extensions)?;
         let registry = services.resolve::<Registry>().await?;
-        let preset = extensions.get::<RequestUser<U>>().map(|user| user.0.clone());
+        let preset = extensions.get::<RequestUser<U>>().map(|user| user.user.clone());
 
         // A request guard's user needs neither the session guard nor a session...
         let session = match (registry.find::<U>(), extensions.get::<Session>()) {

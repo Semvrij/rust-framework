@@ -1169,6 +1169,82 @@ async fn request_guards_replace_a_guest_found_earlier_in_the_request() {
 }
 
 #[tokio::test]
+async fn request_guards_nested_in_another_for_the_same_user_type_still_run() {
+    /// Authenticates a request whose `x-admin-token` header is Taylor's email address.
+    struct AdminTokens {
+        users: Arc<Users>,
+    }
+
+    impl RequestGuard for AdminTokens {
+        type User = User;
+
+        async fn user(&self, request: &Request) -> laravel::Result<Option<User>> {
+            match request.header("x-admin-token") {
+                Some(token @ "taylor@example.com") => self.users.find_for_login(token).await,
+                _ => Ok(None),
+            }
+        }
+    }
+
+    let users = Arc::new(Users::default());
+    let shared = Arc::clone(&users);
+    let app = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_services(move |app| {
+            app.instance_as(shared);
+            app.singleton(|app| async move {
+                Ok(EmailTokens {
+                    users: app.resolve::<Users>().await?,
+                })
+            });
+            app.singleton(|app| async move {
+                Ok(AdminTokens {
+                    users: app.resolve::<Users>().await?,
+                })
+            });
+        })
+        .with_routing(|routing, _| {
+            routing.api(|route| {
+                route.middleware(Authenticate::via::<EmailTokens>()).group(|route| {
+                    route.get("/me", me);
+                    route.middleware(Authenticate::via::<AdminTokens>()).group(|route| {
+                        route.get("/admin", me);
+                    });
+                });
+            });
+        })
+        .create();
+    users.add("taylor@example.com", None);
+    users.add("jess@example.com", None);
+
+    app.get("/api/me")
+        .header("authorization", "Bearer jess@example.com")
+        .await
+        .assert_ok()
+        .assert_see("Hello, jess@example.com");
+    app.get("/api/admin")
+        .header("authorization", "Bearer jess@example.com")
+        .await
+        .assert_unauthorized();
+    app.get("/api/admin")
+        .header("authorization", "Bearer jess@example.com")
+        .header("x-admin-token", "jess@example.com")
+        .await
+        .assert_unauthorized();
+    app.get("/api/admin")
+        .header("authorization", "Bearer jess@example.com")
+        .header("x-admin-token", "taylor@example.com")
+        .await
+        .assert_ok()
+        .assert_see("Hello, taylor@example.com");
+    app.get("/api/admin")
+        .acting_as(&users.get("jess@example.com"))
+        .await
+        .assert_ok()
+        .assert_see("Hello, jess@example.com");
+}
+
+#[tokio::test]
 async fn session_methods_fail_for_users_from_a_request_guard() {
     let (app, _) = with_taylor().await;
 
