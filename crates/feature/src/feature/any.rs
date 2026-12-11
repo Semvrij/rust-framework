@@ -152,14 +152,11 @@ pub fn similar(name: &str) -> Option<&'static str> {
     let unify = |name: &str| name.replace('-', "_");
     let wanted = unify(name);
 
-    let mut names: Vec<&'static str> = inventory::iter::<__Registration>
+    inventory::iter::<__Registration>
         .into_iter()
         .map(|flag| flag.name)
-        .collect();
-    names.sort_unstable();
-    names
-        .into_iter()
-        .find(|defined| *defined != name && unify(defined) == wanted)
+        .filter(|defined| *defined != name && unify(defined) == wanted)
+        .min()
 }
 
 /// Every flag the application defines, sorted by stored name.

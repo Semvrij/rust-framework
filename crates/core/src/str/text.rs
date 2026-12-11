@@ -1,4 +1,4 @@
-use std::ops::{Bound, RangeBounds};
+use std::ops::RangeBounds;
 
 pub(super) fn limit(value: &str, limit: usize, end: &str) -> String {
     match value.char_indices().nth(limit) {
@@ -73,21 +73,12 @@ fn find_ignoring_case(text: &str, phrase: &str) -> Option<(usize, usize)> {
 }
 
 pub(super) fn mask(value: &str, character: char, range: impl RangeBounds<usize>) -> String {
-    let start = match range.start_bound() {
-        Bound::Included(&start) => start,
-        Bound::Excluded(&start) => start.saturating_add(1),
-        Bound::Unbounded => 0,
-    };
-    let end = match range.end_bound() {
-        Bound::Included(&end) => end.saturating_add(1),
-        Bound::Excluded(&end) => end,
-        Bound::Unbounded => usize::MAX,
-    };
+    let bounds = (range.start_bound().cloned(), range.end_bound().cloned());
 
     value
         .chars()
         .enumerate()
-        .map(|(index, c)| if (start..end).contains(&index) { character } else { c })
+        .map(|(index, c)| if bounds.contains(&index) { character } else { c })
         .collect()
 }
 

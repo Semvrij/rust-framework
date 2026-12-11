@@ -2126,43 +2126,29 @@ async fn request_guard_or_session_accepts_bearer_tokens_or_sessions_and_rejects_
     users.add("abigail@example.com", None);
     let taylor = users.get("taylor@example.com");
 
-    // Guest is rejected (redirect on web, 401 on JSON / stateful API).
     app.get("/hybrid").await.assert_redirect_to("/login");
     app.get("/hybrid").json(json!({})).await.assert_unauthorized();
     app.get("/api/hybrid-stateful").await.assert_unauthorized();
 
-    // `.or_session()` on a route without `StartSession` fails loudly instead of silently returning 401.
     app.get("/api/hybrid-stateless")
         .await
         .assert_internal_server_error()
         .assert_see("needs a session");
 
-    // Bearer token authenticates without a session.
-    app.get("/hybrid")
-        .header("authorization", "Bearer taylor@example.com")
-        .await
-        .assert_ok()
-        .assert_see("Hello, taylor@example.com");
-    app.get("/api/hybrid-stateful")
-        .header("authorization", "Bearer taylor@example.com")
-        .await
-        .assert_ok()
-        .assert_see("Hello, taylor@example.com");
-
-    // Browser session authenticates when no bearer token is sent.
     let session = app.post("/sessions/taylor@example.com").await;
-    app.get("/hybrid")
-        .with_cookies_from(&session)
-        .await
-        .assert_ok()
-        .assert_see("Hello, taylor@example.com");
-    app.get("/api/hybrid-stateful")
-        .with_cookies_from(&session)
-        .await
-        .assert_ok()
-        .assert_see("Hello, taylor@example.com");
+    for path in ["/hybrid", "/api/hybrid-stateful"] {
+        app.get(path)
+            .header("authorization", "Bearer taylor@example.com")
+            .await
+            .assert_ok()
+            .assert_see("Hello, taylor@example.com");
+        app.get(path)
+            .with_cookies_from(&session)
+            .await
+            .assert_ok()
+            .assert_see("Hello, taylor@example.com");
+    }
 
-    // Remember-me cookie authenticates via session fallback too.
     let remembered = log_in(&app, "secret-password", true).await;
     app.get("/hybrid")
         .cookie("remember_web", remembered.cookie("remember_web").unwrap())
@@ -2186,7 +2172,6 @@ async fn request_guard_or_session_accepts_bearer_tokens_or_sessions_and_rejects_
         .assert_ok()
         .assert_see("Hello, taylor@example.com");
 
-    // `acting_as` bypasses both guards cleanly.
     app.get("/hybrid")
         .acting_as(&taylor)
         .await
@@ -2313,8 +2298,6 @@ async fn request_guard_chains_fallbacks_with_or_and_optional() {
         .assert_see("Hello, taylor@example.com");
     assert_eq!(header_calls.load(Ordering::SeqCst), 0);
 
-    // An error from an earlier guard propagates instead of falling through.
-    header_calls.store(0, Ordering::SeqCst);
     app.get("/api/or-error")
         .header("x-fail-guard", "1")
         .header("x-api-email", "abigail@example.com")
@@ -2322,7 +2305,6 @@ async fn request_guard_chains_fallbacks_with_or_and_optional() {
         .assert_status(503);
     assert_eq!(header_calls.load(Ordering::SeqCst), 0);
 
-    // `.or().optional()` allows guests when no guard matches.
     app.get("/api/or-optional").await.assert_ok().assert_see("guest");
     app.get("/api/or-optional")
         .header("x-api-email", "abigail@example.com")

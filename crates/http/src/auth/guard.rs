@@ -107,21 +107,8 @@ impl<U> fmt::Debug for RequestUser<U> {
 /// Marks that an optional [`RequestGuard`](super::RequestGuard) ran for `U` without session
 /// fallback and found no user, so [`Auth<U>`] resolves as a guest instead of reading the session
 /// or failing for lack of one.
-pub(crate) struct GuestUser<U>(std::marker::PhantomData<fn() -> U>);
-
-impl<U> Clone for GuestUser<U> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<U> Copy for GuestUser<U> {}
-
-impl<U> Default for GuestUser<U> {
-    fn default() -> Self {
-        Self(std::marker::PhantomData)
-    }
-}
+#[derive(Clone)]
+struct GuestUser<U>(std::marker::PhantomData<fn() -> U>);
 
 /// The [`RequestUser`] without its type, for code that doesn't know the user type, such as
 /// [`Throttle`](crate::http::middleware::Throttle) and the `current_password` validation rule.
@@ -170,7 +157,7 @@ impl<U: Authenticatable> RequestUser<U> {
     /// user for `U`.
     pub(crate) fn mark_guest(extensions: &mut http::Extensions) {
         Self::clear(extensions);
-        extensions.insert(GuestUser::<U>::default());
+        extensions.insert(GuestUser::<U>(std::marker::PhantomData));
         extensions.insert(ErasedGuestUser {
             user_type: std::any::type_name::<U>(),
         });
@@ -261,6 +248,7 @@ impl AuthCache {
 /// that the route's [`RequestGuard`](super::RequestGuard) authenticated. On such a route, when `U`
 /// isn't the session guard's user type, the methods that use the session, such as `login` and
 /// `logout`, fail.
+#[derive(Clone)]
 pub struct Auth<U: Authenticatable>(Arc<State<U>>);
 
 struct State<U: Authenticatable> {
@@ -320,12 +308,6 @@ struct Remembered<Id> {
 impl<Id> Remembered<Id> {
     fn is_expired(&self) -> bool {
         self.expires <= now()
-    }
-}
-
-impl<U: Authenticatable> Clone for Auth<U> {
-    fn clone(&self) -> Self {
-        Self(Arc::clone(&self.0))
     }
 }
 

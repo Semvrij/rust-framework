@@ -1499,6 +1499,10 @@ pub(crate) enum Transform {
 }
 
 impl Transform {
+    fn same_kind(&self, other: &Self) -> bool {
+        std::mem::discriminant(self) == std::mem::discriminant(other)
+    }
+
     #[cfg(test)]
     pub(crate) fn apply_value(&self, value: &mut InputValue) {
         apply_transforms(std::slice::from_ref(self), value);
@@ -1522,56 +1526,29 @@ fn apply_transforms(transforms: &[Transform], value: &mut InputValue) {
                 *value = InputValue::object(map);
             }
         }
-        ValueRepr::Array(_) | ValueRepr::InlineString { .. } | ValueRepr::HeapString(_) => {
-            let mut i = 0;
-            while i < transforms.len() {
-                if matches!(transforms[i], Transform::Strings(_)) {
-                    let end = i + transforms[i..]
-                        .iter()
-                        .take_while(|transform| matches!(transform, Transform::Strings(_)))
-                        .count();
-                    let batch = &transforms[i..end];
-                    match &value.0 {
-                        ValueRepr::Array(_) => each_string(value, &mut String::new(), false, batch),
-                        ValueRepr::InlineString { .. } | ValueRepr::HeapString(_) => {
-                            run_string_transforms("0", value, batch);
-                        }
-                        _ => break,
-                    }
-                    i = end;
-                } else {
-                    i += 1;
+        ValueRepr::Array(_) => {
+            for batch in transforms.chunk_by(Transform::same_kind) {
+                if matches!(batch[0], Transform::Strings(_)) {
+                    each_string(value, &mut String::new(), false, batch);
                 }
             }
         }
+        ValueRepr::InlineString { .. } | ValueRepr::HeapString(_) => run_string_transforms("0", value, transforms),
         _ => {}
     }
 }
 
 fn apply_input_transforms(transforms: &[Transform], input: &mut InputObject) {
-    let mut i = 0;
-    while i < transforms.len() {
-        if matches!(transforms[i], Transform::Strings(_)) {
-            let end = i + transforms[i..]
-                .iter()
-                .take_while(|transform| matches!(transform, Transform::Strings(_)))
-                .count();
-            each_field_string(input, &mut String::new(), false, &transforms[i..end]);
-            i = end;
-        } else {
-            let end = i + transforms[i..]
-                .iter()
-                .take_while(|transform| matches!(transform, Transform::Object(_)))
-                .count();
-            let batch = &transforms[i..end];
-            transform_object(input, &|json| {
+    for batch in transforms.chunk_by(Transform::same_kind) {
+        match &batch[0] {
+            Transform::Strings(_) => each_field_string(input, &mut String::new(), false, batch),
+            Transform::Object(_) => transform_object(input, &|json| {
                 for transform in batch {
                     if let Transform::Object(f) = transform {
                         f(json);
                     }
                 }
-            });
-            i = end;
+            }),
         }
     }
 }

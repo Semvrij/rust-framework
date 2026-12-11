@@ -76,9 +76,6 @@ impl Typesense {
 
 impl Engine for Typesense {
     async fn upsert(&self, index: &Index, documents: &[Document]) -> Result<()> {
-        if documents.is_empty() {
-            return Ok(());
-        }
         // An upsert without the optional vector keeps the document's old one in the vector index,...
         // so a row that lost its embedding is deleted first, and imported again without one...
         if index.dimensions.is_some() {

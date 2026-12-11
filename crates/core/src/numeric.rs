@@ -57,17 +57,8 @@ impl ParseDecimalError {
 /// Returns [`ParseDecimalError`] when the text is malformed, exceeds [`MAX_DECIMAL_DIGITS`], or
 /// has an exponent outside `-MAX_DECIMAL_EXPONENT..=MAX_DECIMAL_EXPONENT`.
 pub fn validate_decimal_text(text: &str) -> Result<(), ParseDecimalError> {
-    if text.is_empty() {
-        return Err(ParseDecimalError::invalid());
-    }
-
     let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
-    let (mantissa, exponent) = match unsigned.split_once(['e', 'E']) {
-        Some((mantissa, exponent)) => (mantissa, Some(exponent)),
-        None => (unsigned, None),
-    };
-
-    if let Some(exponent) = exponent {
+    let mantissa = if let Some((mantissa, exponent)) = unsigned.split_once(['e', 'E']) {
         let exp_digits = exponent.strip_prefix(['+', '-']).unwrap_or(exponent);
         if exp_digits.is_empty() || !exp_digits.bytes().all(|byte| byte.is_ascii_digit()) {
             return Err(ParseDecimalError::invalid());
@@ -78,18 +69,12 @@ pub fn validate_decimal_text(text: &str) -> Result<(), ParseDecimalError> {
         if !(-MAX_DECIMAL_EXPONENT..=MAX_DECIMAL_EXPONENT).contains(&parsed) {
             return Err(ParseDecimalError::exponent_out_of_range());
         }
-    }
-
-    let (integer, fraction) = match mantissa.split_once('.') {
-        Some((integer, fraction)) => {
-            if fraction.contains('.') {
-                return Err(ParseDecimalError::invalid());
-            }
-            (integer, fraction)
-        }
-        None => (mantissa, ""),
+        mantissa
+    } else {
+        unsigned
     };
 
+    let (integer, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
     if (integer.is_empty() && fraction.is_empty())
         || !integer.bytes().all(|byte| byte.is_ascii_digit())
         || !fraction.bytes().all(|byte| byte.is_ascii_digit())

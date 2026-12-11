@@ -194,7 +194,7 @@ impl Prepared {
             outcome => outcome,
         };
         if let Some((recording, sent)) = sent {
-            recording.record(&sent, outcome.as_ref().ok().map(StreamedResponse::so_far));
+            recording.record(sent, outcome.as_ref().ok().map(StreamedResponse::so_far));
         }
         log(
             head,

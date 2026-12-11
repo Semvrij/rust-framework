@@ -117,8 +117,7 @@ impl FileResponse {
             content_disposition(disposition, &self.name),
         );
 
-        let selected = range.map(|value| byte_range(value, size)).transpose();
-        let (start, length) = match selected {
+        let (start, length) = match byte_range(range, size) {
             Err(()) => {
                 *response.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
                 response
@@ -126,7 +125,7 @@ impl FileResponse {
                     .insert(header::CONTENT_RANGE, HeaderValue::try_from(format!("bytes */{size}"))?);
                 return Ok(response);
             }
-            Ok(Some(Some((start, length)))) => {
+            Ok(Some((start, length))) => {
                 *response.status_mut() = StatusCode::PARTIAL_CONTENT;
                 response.headers_mut().insert(
                     header::CONTENT_RANGE,
@@ -134,7 +133,7 @@ impl FileResponse {
                 );
                 (start, length)
             }
-            _ => (0, size),
+            Ok(None) => (0, size),
         };
         response
             .headers_mut()
@@ -460,8 +459,8 @@ fn upload_error(error: crate::Error) -> crate::Error {
     error
 }
 
-pub(super) fn byte_range(value: &str, size: u64) -> Result<Option<(u64, u64)>, ()> {
-    let Some(value) = value.strip_prefix("bytes=") else {
+pub(super) fn byte_range(range: Option<&str>, size: u64) -> Result<Option<(u64, u64)>, ()> {
+    let Some(value) = range.and_then(|value| value.strip_prefix("bytes=")) else {
         return Ok(None);
     };
     if value.contains(',') {

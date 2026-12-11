@@ -26,6 +26,7 @@ use crate::time::MomentInternals as _;
 /// [`Mailable`] to [`send`](Self::send), [`queue`](Self::queue), or
 /// [`send_background`](Self::send_background).
 #[must_use = "an email is sent only by `send`, `queue`, or `send_background`"]
+#[derive(Debug)]
 pub struct PendingMail {
     mailer: Option<String>,
     envelope: Envelope,
@@ -218,15 +219,6 @@ impl PendingMail {
             mailable: Built::new(mailable),
             email,
         })
-    }
-}
-
-impl fmt::Debug for PendingMail {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PendingMail")
-            .field("mailer", &self.mailer)
-            .field("envelope", &self.envelope)
-            .finish()
     }
 }
 

@@ -498,6 +498,35 @@ mod models {
         order: Order,
     }
 
+    fn with_database() -> super::ApplicationBuilder {
+        configure().with_config(|config, _| {
+            let mut connection = ConnectionConfig::new("sqlite::memory:");
+            connection.max_connections = 1;
+            config.database.default = "app".into();
+            config.database.add_connection("app", connection);
+        })
+    }
+
+    async fn create_tables() -> laravel::Result<()> {
+        let connection = db::default_connection()?;
+        connection
+            .schema()
+            .create("teams", |table| {
+                table.id();
+                table.string("slug");
+            })
+            .await?;
+        connection
+            .schema()
+            .create("orders", |table| {
+                table.id();
+                table.big_integer("team_id");
+                table.big_integer("total");
+            })
+            .await?;
+        Ok(())
+    }
+
     fn application() -> laravel::Application {
         let mut channels = Channels::default();
         channels.private("teams.{team}", |team: Team| async move { Ok(team.slug != "closed") });
@@ -505,13 +534,7 @@ mod models {
             Ok(order.team_id == team.id && order.total < 100)
         });
 
-        configure()
-            .with_config(|config, _| {
-                let mut connection = ConnectionConfig::new("sqlite::memory:");
-                connection.max_connections = 1;
-                config.database.default = "app".into();
-                config.database.add_connection("app", connection);
-            })
+        with_database()
             .with_routing(move |routing, _| {
                 routing.routes(move |routes| {
                     routes.post("/broadcasting/auth", channels);
@@ -525,21 +548,7 @@ mod models {
         let app = application();
         let (laravel, order) = app
             .scope(async || {
-                db::default_connection()?
-                    .schema()
-                    .create("teams", |table| {
-                        table.id();
-                        table.string("slug");
-                    })
-                    .await?;
-                db::default_connection()?
-                    .schema()
-                    .create("orders", |table| {
-                        table.id();
-                        table.big_integer("team_id");
-                        table.big_integer("total");
-                    })
-                    .await?;
+                create_tables().await?;
                 let laravel = create!(Team { id: 7, slug: "laravel" }).await?;
                 create!(Team { id: 8, slug: "closed" }).await?;
                 let order = create!(Order {
@@ -604,13 +613,7 @@ mod models {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let calls = Arc::new(AtomicUsize::new(0));
-        let app = configure()
-            .with_config(|config, _| {
-                let mut connection = ConnectionConfig::new("sqlite::memory:");
-                connection.max_connections = 1;
-                config.database.default = "app".into();
-                config.database.add_connection("app", connection);
-            })
+        let app = with_database()
             .with_routing({
                 let calls = Arc::clone(&calls);
                 move |routing, _| {
@@ -631,21 +634,7 @@ mod models {
             .create();
 
         app.scope(async || {
-            db::default_connection()?
-                .schema()
-                .create("teams", |table| {
-                    table.id();
-                    table.string("slug");
-                })
-                .await?;
-            db::default_connection()?
-                .schema()
-                .create("orders", |table| {
-                    table.id();
-                    table.big_integer("team_id");
-                    table.big_integer("total");
-                })
-                .await?;
+            create_tables().await?;
             db::default_connection()?
                 .schema()
                 .create("notes", |table| {

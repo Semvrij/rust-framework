@@ -135,18 +135,11 @@ impl Authenticate {
 
 type TryGuard<U> = fn(&Request) -> BoxFuture<'_, Result<Option<U>>>;
 
+#[derive(Clone)]
 struct FallbackGuard<U> {
     name: &'static str,
     authenticate: TryGuard<U>,
 }
-
-impl<U> Clone for FallbackGuard<U> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<U> Copy for FallbackGuard<U> {}
 
 /// Lets through requests that a [`RequestGuard`] authenticates. See [`Authenticate::via`].
 ///
@@ -370,22 +363,19 @@ impl<G: RequestGuard> Middleware for AuthenticateVia<G> {
                     forget_cached::<G::User>(&request);
                     RequestUser::insert(request.extensions_mut(), user);
                 }
-                None => match (self.session, self.optional) {
-                    (true, false) => {
-                        clear_request_state::<G::User>(&mut request);
-                        if !Auth::<G::User>::of(request.parts()).await?.check().await? {
-                            return Err(unauthenticated());
-                        }
-                    }
-                    (true, true) => {
-                        clear_request_state::<G::User>(&mut request);
-                    }
-                    (false, false) => return Err(unauthenticated()),
-                    (false, true) => {
-                        RequestUser::<G::User>::mark_guest(request.extensions_mut());
+                None if self.session => {
+                    if RequestUser::<G::User>::clear(request.extensions_mut()) {
                         forget_cached::<G::User>(&request);
                     }
-                },
+                    if !self.optional && !Auth::<G::User>::of(request.parts()).await?.check().await? {
+                        return Err(unauthenticated());
+                    }
+                }
+                None if self.optional => {
+                    RequestUser::<G::User>::mark_guest(request.extensions_mut());
+                    forget_cached::<G::User>(&request);
+                }
+                None => return Err(unauthenticated()),
             }
         }
 
@@ -396,12 +386,6 @@ impl<G: RequestGuard> Middleware for AuthenticateVia<G> {
 fn forget_cached<U: Authenticatable>(request: &Request) {
     if let Some(cache) = AuthCache::of(&request.parts().extensions) {
         cache.forget::<U>();
-    }
-}
-
-fn clear_request_state<U: Authenticatable>(request: &mut Request) {
-    if RequestUser::<U>::clear(request.extensions_mut()) {
-        forget_cached::<U>(request);
     }
 }
 

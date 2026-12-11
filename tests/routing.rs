@@ -61,7 +61,12 @@ async fn domains_take_precedence_and_supply_parameters_to_handlers_and_middlewar
         .assert_ok()
         .assert_json(json!({"account": "acme", "user": 42,
             "domain": "{account}.example.com", "uri": "/users/{user}"}));
-    for host in ["example.com", "other.test", "deep.acme.example.com"] {
+    for host in [
+        "example.com",
+        "other.test",
+        "deep.acme.example.com",
+        "acme.example.com.test",
+    ] {
         app.get("/users/42")
             .header("host", host)
             .await

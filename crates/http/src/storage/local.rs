@@ -87,10 +87,7 @@ impl Local {
         crate::task::spawn_blocking(move || {
             let mut file = dir.open(&path).map_err(|e| error::io(&path, e))?;
             let metadata = file_metadata(&path, &file.metadata()?)?;
-            if let Some(Ok(Some((start, _)))) = range
-                .as_deref()
-                .map(|value| super::web::byte_range(value, metadata.size))
-            {
+            if let Ok(Some((start, _))) = super::web::byte_range(range.as_deref(), metadata.size) {
                 io::Seek::seek(&mut file, io::SeekFrom::Start(start))?;
             }
             Ok(ReadFile {

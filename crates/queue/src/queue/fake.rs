@@ -93,11 +93,7 @@ impl QueueFake {
     /// the selection before you dispatch jobs.
     #[must_use = "keep the selected queue fake alive while exercising the application"]
     pub fn only<J: Job>(self) -> Self {
-        self.recording
-            .state()
-            .only
-            .get_or_insert_with(HashSet::new)
-            .insert(J::NAME);
+        self.recording.state().only.insert(J::NAME);
         self
     }
 
@@ -850,7 +846,7 @@ impl Recording {
 
 #[derive(Default)]
 struct State {
-    only: Option<HashSet<&'static str>>,
+    only: HashSet<&'static str>,
     except: HashSet<&'static str>,
     records: Vec<Record>,
     batches: Vec<RecordedBatch>,
@@ -863,7 +859,7 @@ struct RecordedBatch {
 
 impl State {
     fn selects(&self, job: &str) -> bool {
-        !self.except.contains(job) && self.only.as_ref().is_none_or(|jobs| jobs.contains(job))
+        !self.except.contains(job) && (self.only.is_empty() || self.only.contains(job))
     }
 }
 

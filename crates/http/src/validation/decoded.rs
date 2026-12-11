@@ -1436,35 +1436,22 @@ impl<T: Project + ?Sized> Project for Box<T> {
     }
 }
 
-fn project_seq<'a, T: 'a>(
-    items: impl Iterator<Item = &'a T>,
-    raw: Option<&'a InputValue>,
-    mut project_item: impl FnMut(&'a T, Option<&'a InputValue>) -> Decoded<'a>,
-) -> Decoded<'a> {
-    let mut projected = Vec::with_capacity(items.size_hint().0);
-    if let Some(slice) = raw.and_then(InputValue::as_array) {
-        for (index, item) in items.enumerate() {
-            projected.push(project_item(item, slice.get(index)));
-        }
-        return Decoded::List(projected.into_boxed_slice());
-    }
-
-    let raw_entries = raw.and_then(sorted_list_entries);
-    for (index, item) in items.enumerate() {
-        let entry_raw = raw_entries
-            .as_ref()
-            .and_then(|entries| entries.get(index))
-            .map(|(_, v)| *v);
-        projected.push(project_item(item, entry_raw));
-    }
-    Decoded::List(projected.into_boxed_slice())
-}
-
 impl<T: Project> Project for Vec<T> {
     const HAS_TRANSFORM: bool = T::HAS_TRANSFORM;
 
     fn project<'a>(&'a self, raw: Option<&'a InputValue>, ctx: &ProjectContext) -> Decoded<'a> {
-        project_seq(self.iter(), raw, |item, r| item.project(r, ctx))
+        let mut projected = Vec::with_capacity(self.len());
+        if let Some(slice) = raw.and_then(InputValue::as_array) {
+            for (index, item) in self.iter().enumerate() {
+                projected.push(item.project(slice.get(index), ctx));
+            }
+        } else {
+            let entries = raw.and_then(sorted_list_entries).unwrap_or_default();
+            for (index, item) in self.iter().enumerate() {
+                projected.push(item.project(entries.get(index).map(|(_, value)| *value), ctx));
+            }
+        }
+        Decoded::List(projected.into_boxed_slice())
     }
 
     fn transform(&mut self) {
@@ -1481,13 +1468,12 @@ impl<T: Project> Project for Vec<T> {
 /// [`Decoded::Missing`] slot for entries that failed to decode. Rejects sets where distinct
 /// pre-transform entries merge during `transform` / `transform_text`.
 fn project_set<'a, T: Project + DeserializeOwned + Eq + 'a>(
-    len: usize,
-    stored: impl Iterator<Item = &'a T>,
+    stored: impl ExactSizeIterator<Item = &'a T>,
     get: impl Fn(&T) -> Option<&'a T>,
     raw: Option<&'a InputValue>,
     ctx: &ProjectContext,
-    mut project_item: impl FnMut(&'a T, Option<&'a InputValue>) -> Decoded<'a>,
 ) -> Decoded<'a> {
+    let len = stored.len();
     let entries: Vec<&'a InputValue> = if let Some(items) = raw.and_then(InputValue::as_array) {
         items.iter().collect()
     } else if let Some(list) = raw.and_then(sorted_list_entries) {
@@ -1495,7 +1481,7 @@ fn project_set<'a, T: Project + DeserializeOwned + Eq + 'a>(
     } else {
         return Decoded::Set(Box::new(DecodedSet {
             len,
-            items: stored.map(|item| project_item(item, None)).collect(),
+            items: stored.map(|item| item.project(None, ctx)).collect(),
             walk: Vec::new(),
             has_colliding_items: false,
         }));
@@ -1536,7 +1522,7 @@ fn project_set<'a, T: Project + DeserializeOwned + Eq + 'a>(
                             drop(seen);
                             return Decoded::Set(Box::new(DecodedSet {
                                 len,
-                                items: stored.map(|item| project_item(item, None)).collect(),
+                                items: stored.map(|item| item.project(None, ctx)).collect(),
                                 walk: Vec::new(),
                                 has_colliding_items: true,
                             }));
@@ -1556,7 +1542,7 @@ fn project_set<'a, T: Project + DeserializeOwned + Eq + 'a>(
         let idx = match matched_item {
             Some((item, entry)) => {
                 let idx = items.len();
-                items.push(project_item(item, Some(entry)));
+                items.push(item.project(Some(entry), ctx));
                 idx
             }
             None => *missing_index.get_or_insert_with(|| {
@@ -1580,14 +1566,7 @@ impl<T: Project + DeserializeOwned + Eq + Hash, S: BuildHasher> Project for Hash
     const HAS_TRANSFORM: bool = T::HAS_TRANSFORM;
 
     fn project<'a>(&'a self, raw: Option<&'a InputValue>, ctx: &ProjectContext) -> Decoded<'a> {
-        project_set(
-            self.len(),
-            self.iter(),
-            |item| self.get(item),
-            raw,
-            ctx,
-            |item, r| item.project(r, ctx),
-        )
+        project_set(self.iter(), |item| self.get(item), raw, ctx)
     }
 
     fn transform(&mut self) {
@@ -1609,14 +1588,7 @@ impl<T: Project + DeserializeOwned + Ord> Project for BTreeSet<T> {
     const HAS_TRANSFORM: bool = T::HAS_TRANSFORM;
 
     fn project<'a>(&'a self, raw: Option<&'a InputValue>, ctx: &ProjectContext) -> Decoded<'a> {
-        project_set(
-            self.len(),
-            self.iter(),
-            |item| self.get(item),
-            raw,
-            ctx,
-            |item, r| item.project(r, ctx),
-        )
+        project_set(self.iter(), |item| self.get(item), raw, ctx)
     }
 
     fn transform(&mut self) {
@@ -1638,14 +1610,7 @@ impl<T: Project + DeserializeOwned + Eq + Hash, S: BuildHasher> Project for Inde
     const HAS_TRANSFORM: bool = T::HAS_TRANSFORM;
 
     fn project<'a>(&'a self, raw: Option<&'a InputValue>, ctx: &ProjectContext) -> Decoded<'a> {
-        project_set(
-            self.len(),
-            self.iter(),
-            |item| self.get(item),
-            raw,
-            ctx,
-            |item, r| item.project(r, ctx),
-        )
+        project_set(self.iter(), |item| self.get(item), raw, ctx)
     }
 
     fn transform(&mut self) {
@@ -1663,15 +1628,15 @@ impl<T: Project + DeserializeOwned + Eq + Hash, S: BuildHasher> Project for Inde
     }
 }
 
-fn project_stored_map<'a, K: Project + 'a, V: 'a>(
+fn project_stored_map<'a, K: Project + 'a, V: Project + 'a>(
     iter: impl Iterator<Item = (&'a K, &'a V)>,
     ctx: &ProjectContext,
-    mut project_val: impl FnMut(&'a V, Option<&'a InputValue>) -> Decoded<'a>,
 ) -> Vec<(String, Decoded<'a>, Decoded<'a>)> {
+    let key_ctx = ProjectContext::new(false);
     iter.map(|(k_ref, v_ref)| {
-        let key = k_ref.project(None, ctx);
+        let key = k_ref.project(None, &key_ctx);
         let key_str = key.numeric_or_text().map(Cow::into_owned).unwrap_or_default();
-        let value = project_val(v_ref, None);
+        let value = v_ref.project(None, ctx);
         (key_str, key, value)
     })
     .collect()
@@ -1680,18 +1645,17 @@ fn project_stored_map<'a, K: Project + 'a, V: 'a>(
 /// Projects a map keyed by the submitted keys that decode to one of its keys, in submitted order,
 /// or by its own keys for a default. Two submitted keys that decode to the same key (`1` and `01`)
 /// mark the map as having colliding keys before any stored value is projected more than once.
-fn project_map<'a, K: Project + DeserializeOwned + 'a, V: 'a>(
-    len: usize,
-    iter: impl Iterator<Item = (&'a K, &'a V)>,
+fn project_map<'a, K: Project + DeserializeOwned + 'a, V: Project + 'a>(
+    iter: impl ExactSizeIterator<Item = (&'a K, &'a V)>,
     get: impl Fn(&K) -> Option<(&'a K, &'a V)>,
     raw: Option<&'a InputValue>,
-    mut project_val: impl FnMut(&'a V, Option<&'a InputValue>) -> Decoded<'a>,
+    ctx: &ProjectContext,
 ) -> Decoded<'a> {
-    let ctx = ProjectContext::new(false);
+    let len = iter.len();
     let Some(raw_map) = raw.and_then(InputValue::as_object) else {
         return Decoded::Map(Box::new(DecodedMap {
             len,
-            entries: project_stored_map(iter, &ctx, project_val),
+            entries: project_stored_map(iter, ctx),
             has_colliding_keys: false,
         }));
     };
@@ -1705,18 +1669,19 @@ fn project_map<'a, K: Project + DeserializeOwned + 'a, V: 'a>(
             if !seen.insert(std::ptr::from_ref(k_ref)) {
                 return Decoded::Map(Box::new(DecodedMap {
                     len,
-                    entries: project_stored_map(iter, &ctx, project_val),
+                    entries: project_stored_map(iter, ctx),
                     has_colliding_keys: true,
                 }));
             }
             matched.push((raw_key, k_ref, v_ref, raw_val));
         }
     }
+    let key_ctx = ProjectContext::new(false);
     let entries = matched
         .into_iter()
         .map(|(raw_key, k_ref, v_ref, raw_val)| {
-            let value = project_val(v_ref, Some(raw_val));
-            (raw_key.clone(), k_ref.project(None, &ctx), value)
+            let value = v_ref.project(Some(raw_val), ctx);
+            (raw_key.clone(), k_ref.project(None, &key_ctx), value)
         })
         .collect();
     Decoded::Map(Box::new(DecodedMap {
@@ -1730,13 +1695,7 @@ impl<K: Project + DeserializeOwned + Eq + Hash, V: Project, S: BuildHasher> Proj
     const HAS_TRANSFORM: bool = V::HAS_TRANSFORM;
 
     fn project<'a>(&'a self, raw: Option<&'a InputValue>, ctx: &ProjectContext) -> Decoded<'a> {
-        project_map(
-            self.len(),
-            self.iter(),
-            |k| self.get_key_value(k),
-            raw,
-            |v, r| v.project(r, ctx),
-        )
+        project_map(self.iter(), |k| self.get_key_value(k), raw, ctx)
     }
 
     fn transform(&mut self) {
@@ -1753,13 +1712,7 @@ impl<K: Project + DeserializeOwned + Ord, V: Project> Project for BTreeMap<K, V>
     const HAS_TRANSFORM: bool = V::HAS_TRANSFORM;
 
     fn project<'a>(&'a self, raw: Option<&'a InputValue>, ctx: &ProjectContext) -> Decoded<'a> {
-        project_map(
-            self.len(),
-            self.iter(),
-            |k| self.get_key_value(k),
-            raw,
-            |v, r| v.project(r, ctx),
-        )
+        project_map(self.iter(), |k| self.get_key_value(k), raw, ctx)
     }
 
     fn transform(&mut self) {
@@ -1776,13 +1729,7 @@ impl<K: Project + DeserializeOwned + Eq + Hash, V: Project, S: BuildHasher> Proj
     const HAS_TRANSFORM: bool = V::HAS_TRANSFORM;
 
     fn project<'a>(&'a self, raw: Option<&'a InputValue>, ctx: &ProjectContext) -> Decoded<'a> {
-        project_map(
-            self.len(),
-            self.iter(),
-            |k| self.get_key_value(k),
-            raw,
-            |v, r| v.project(r, ctx),
-        )
+        project_map(self.iter(), |k| self.get_key_value(k), raw, ctx)
     }
 
     fn transform(&mut self) {

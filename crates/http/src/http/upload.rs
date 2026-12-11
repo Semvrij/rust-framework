@@ -2,7 +2,7 @@ use std::convert::Infallible;
 use std::fmt;
 use std::path::Path;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use axum::body::{Body, Bytes};
@@ -397,17 +397,14 @@ pub async fn peek_field(body: Body, content_type: &str, name: &str) -> Result<(O
         return Ok((None, body));
     };
 
-    let peeking = Arc::new(Mutex::new(Peeking {
+    let mut peeking = Peeking {
         body,
         read: BytesMut::new(),
         failed: None,
-    }));
+    };
 
     let value = {
-        let source = Arc::clone(&peeking);
-        let stream = futures_util::stream::poll_fn(move |cx| {
-            source.lock().unwrap_or_else(PoisonError::into_inner).poll_next(cx)
-        });
+        let stream = futures_util::stream::poll_fn(|cx| peeking.poll_next(cx));
         let mut multipart = multer::Multipart::new(stream, boundary);
 
         loop {
@@ -425,17 +422,14 @@ pub async fn peek_field(body: Body, content_type: &str, name: &str) -> Result<(O
         }
     };
 
-    let mut peeking = peeking.lock().unwrap_or_else(PoisonError::into_inner);
-    let failed = peeking.failed.take();
+    let Peeking { body, read, failed } = peeking;
     if failed.as_ref().is_some_and(|error| is_timed_out(error)) {
         return Err(body_timed_out());
     }
-    let read = std::mem::take(&mut peeking.read).freeze();
-    let rest = std::mem::take(&mut peeking.body);
 
-    let replayed = futures_util::stream::iter((!read.is_empty()).then_some(Ok(read)))
+    let replayed = futures_util::stream::iter((!read.is_empty()).then_some(Ok(read.freeze())))
         .chain(futures_util::stream::iter(failed.map(Err)))
-        .chain(rest.into_data_stream());
+        .chain(body.into_data_stream());
 
     Ok((value, Body::from_stream(replayed)))
 }

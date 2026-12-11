@@ -2207,6 +2207,15 @@ async fn models_are_route_parameters_by_their_route_key() -> laravel::Result<()>
     .await
 }
 
+fn record_selects(selects: &Arc<Mutex<Vec<String>>>) {
+    let selects = Arc::clone(selects);
+    db::listen(move |query| {
+        if query.sql.starts_with("select") {
+            selects.lock().unwrap().push(query.sql.clone());
+        }
+    });
+}
+
 #[tokio::test]
 async fn a_nested_model_binds_only_when_it_belongs_to_the_earlier_parameters_model() -> laravel::Result<()> {
     let app = app();
@@ -2252,14 +2261,7 @@ async fn a_nested_model_binds_only_when_it_belongs_to_the_earlier_parameters_mod
             name: "Admiral"
         })
         .await?;
-        db::listen({
-            let selects = Arc::clone(&selects);
-            move |query| {
-                if query.sql.starts_with("select") {
-                    selects.lock().unwrap().push(query.sql.clone());
-                }
-            }
-        });
+        record_selects(&selects);
 
         Ok::<_, laravel::Error>(())
     })
@@ -2338,14 +2340,7 @@ async fn a_route_finds_a_model_by_the_field_its_parameter_names() -> laravel::Re
                 title: "Abigail's"
             })
             .await?;
-            db::listen({
-                let selects = Arc::clone(&selects);
-                move |query| {
-                    if query.sql.starts_with("select") {
-                        selects.lock().unwrap().push(query.sql.clone());
-                    }
-                }
-            });
+            record_selects(&selects);
 
             Ok::<_, laravel::Error>((taylor, post))
         })
@@ -2449,14 +2444,7 @@ async fn a_nested_model_binds_through_the_parents_relationships() -> laravel::Re
             title: "abigail"
         })
         .await?;
-        db::listen({
-            let selects = Arc::clone(&selects);
-            move |query| {
-                if query.sql.starts_with("select") {
-                    selects.lock().unwrap().push(query.sql.clone());
-                }
-            }
-        });
+        record_selects(&selects);
 
         Ok::<_, laravel::Error>(())
     })
@@ -2554,14 +2542,7 @@ async fn a_policy_and_the_handler_share_one_lookup_of_the_bound_model() -> larav
             title: "Hello"
         })
         .await?;
-        db::listen({
-            let selects = Arc::clone(&selects);
-            move |query| {
-                if query.sql.starts_with("select") {
-                    selects.lock().unwrap().push(query.sql.clone());
-                }
-            }
-        });
+        record_selects(&selects);
 
         Ok::<_, laravel::Error>(())
     })

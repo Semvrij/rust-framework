@@ -186,7 +186,7 @@ async fn advance_claimed(
             }
             emit(RunCompleted {
                 run_id: id,
-                workflow: record.workflow.clone(),
+                workflow: record.workflow,
             })
             .await;
 

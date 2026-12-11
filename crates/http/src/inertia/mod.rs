@@ -719,14 +719,12 @@ impl<M: Middleware> crate::http::Middleware for Handle<M> {
         let session = request.extension::<crate::session::Session>().cloned();
 
         let handled = OnceLock::new();
-        let handled = &handled;
-        let flashed = OnceLock::new();
-        let flashed = &flashed;
+        let mut flashed = None;
 
         let response = layer
             .handle_with(
                 request.into_http(),
-                |mut request| async move {
+                async |mut request| {
                     let inertia = request
                         .extensions()
                         .get::<::inertia::Inertia>()
@@ -751,9 +749,7 @@ impl<M: Middleware> crate::http::Middleware for Handle<M> {
                     }
                     // Inertia replaces some responses, such as a redirect to a fragment...
                     // so the session flashes the redirect's data from the response Inertia sends...
-                    if let Some(flash) = response.extensions_mut().remove::<Flash>() {
-                        let _ = flashed.set(flash);
-                    }
+                    flashed = response.extensions_mut().remove::<Flash>();
 
                     Ok::<_, Infallible>(response.into_http())
                 },
@@ -782,7 +778,7 @@ impl<M: Middleware> crate::http::Middleware for Handle<M> {
         {
             session.reflash();
         }
-        if let Some(flash) = flashed.get().cloned() {
+        if let Some(flash) = flashed {
             response.extensions_mut().insert(flash);
         }
 

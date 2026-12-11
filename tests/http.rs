@@ -264,45 +264,39 @@ async fn redirect_routes_fill_in_their_parameters() {
 async fn options_requests_are_answered_with_the_routes_methods() {
     let app = app(false, &Trace::default());
 
-    let allow = |response: &laravel::testing::TestResponse| {
-        let mut methods: Vec<String> = response
-            .header("allow")
-            .unwrap_or_default()
-            .split(',')
-            .map(|method| method.trim().to_owned())
-            .collect();
-        methods.sort();
-        methods
-    };
-
-    let options = app.request(laravel::http::Method::OPTIONS, "/users/1").await;
-    options.assert_ok();
-    assert_eq!(allow(&options), ["GET", "HEAD"]);
-
-    let wrong = app.delete("/users/1").await;
-    wrong.assert_status(405);
-    assert_eq!(allow(&wrong), ["GET", "HEAD"]);
+    app.request(Method::OPTIONS, "/users/1")
+        .await
+        .assert_ok()
+        .assert_header("allow", "GET, HEAD");
+    app.delete("/users/1")
+        .await
+        .assert_status(405)
+        .assert_header("allow", "GET, HEAD");
 }
 
 #[tokio::test]
-async fn routes_api_requests_under_the_api_prefix() {
-    let app = app(false, &Trace::default());
+async fn api_routes_use_the_api_prefix_without_the_web_group() {
+    let trace = Trace::default();
+    let app = app(false, &trace);
 
     app.get("/api/status")
         .await
         .assert_ok()
         .assert_json(json!({ "ok": true }));
+    assert_eq!(trace.take(), ["global (-)"]);
 }
 
 #[tokio::test]
-async fn unmatched_requests_render_a_not_found_page() {
-    let app = app(false, &Trace::default());
+async fn unmatched_requests_run_global_middleware_and_render_a_not_found_page() {
+    let trace = Trace::default();
+    let app = app(false, &trace);
 
     app.get("/nope")
         .await
         .assert_not_found()
         .assert_see("404")
         .assert_see("Not Found");
+    assert_eq!(trace.take(), ["global (-)"]);
 }
 
 #[tokio::test]
@@ -313,26 +307,6 @@ async fn middleware_runs_global_then_group_then_route() {
     app.get("/admin/open").await.assert_ok();
 
     assert_eq!(trace.take(), ["global (-)", "web (/admin/open)", "admin (/admin/open)"]);
-}
-
-#[tokio::test]
-async fn global_middleware_run_for_requests_no_route_matches() {
-    let trace = Trace::default();
-    let app = app(false, &trace);
-
-    app.get("/nope").await.assert_not_found();
-
-    assert_eq!(trace.take(), ["global (-)"]);
-}
-
-#[tokio::test]
-async fn api_routes_dont_get_the_web_group() {
-    let trace = Trace::default();
-    let app = app(false, &trace);
-
-    app.get("/api/status").await.assert_ok();
-
-    assert_eq!(trace.take(), ["global (-)"]);
 }
 
 #[tokio::test]

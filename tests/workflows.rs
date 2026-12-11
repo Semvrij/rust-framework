@@ -1674,9 +1674,9 @@ mod database {
         }
     }
 
-    fn fenced_app(directory: &crate::support::TempDir) -> Application {
+    async fn start_fenced_run(directory: &crate::support::TempDir) -> (Application, workflow::RunId) {
         let url = format!("sqlite://{}?mode=rwc", directory.join("workflows.sqlite").display());
-        Application::configure()
+        let app = Application::configure()
             .for_testing(env!("CARGO_MANIFEST_DIR"))
             .with_env("WORKFLOW_STORE", "database")
             .with_config(move |config, _| {
@@ -1691,14 +1691,7 @@ mod database {
             .with_services(|services| {
                 services.instance(TakeoverGate::default());
             })
-            .create()
-    }
-
-    #[tokio::test]
-    async fn a_stale_advance_whose_lease_was_taken_over_cannot_overwrite_the_run() {
-        let directory = crate::support::TempDir::new("workflows-fenced");
-        let app = fenced_app(&directory);
-        let gate = app.resolve::<TakeoverGate>().await;
+            .create();
 
         let id = app
             .scope(async || {
@@ -1708,9 +1701,15 @@ mod database {
             })
             .await
             .unwrap();
-        let events = app.scope(async || laravel::event::fake()).await;
+        (app, id)
+    }
 
-        let first_worker = {
+    async fn take_over_lease(
+        app: &Application,
+        id: workflow::RunId,
+        gate: &TakeoverGate,
+    ) -> (tokio::task::JoinHandle<()>, tokio::task::JoinHandle<()>) {
+        let spawn_worker = || {
             let app = app.clone();
             tokio::spawn(async move {
                 app.command("queue:work --max-jobs=1 --stop-when-empty")
@@ -1718,6 +1717,7 @@ mod database {
                     .assert_successful();
             })
         };
+        let first_worker = spawn_worker();
         gate.first_entered.notified().await;
 
         // Simulate the first worker stalling past its lease, so recovery queues another advance...
@@ -1732,15 +1732,18 @@ mod database {
         .unwrap();
         app.command("workflow:recover").await.assert_successful();
 
-        let second_worker = {
-            let app = app.clone();
-            tokio::spawn(async move {
-                app.command("queue:work --max-jobs=1 --stop-when-empty")
-                    .await
-                    .assert_successful();
-            })
-        };
+        let second_worker = spawn_worker();
         gate.second_entered.notified().await;
+        (first_worker, second_worker)
+    }
+
+    #[tokio::test]
+    async fn a_stale_advance_whose_lease_was_taken_over_cannot_overwrite_the_run() {
+        let directory = crate::support::TempDir::new("workflows-fenced");
+        let (app, id) = start_fenced_run(&directory).await;
+        let gate = app.resolve::<TakeoverGate>().await;
+        let events = app.scope(async || laravel::event::fake()).await;
+        let (first_worker, second_worker) = take_over_lease(&app, id, &gate).await;
 
         // Release the stale worker while the second worker still holds the run as Running...
         gate.first_continue.notify_one();
@@ -1979,48 +1982,9 @@ mod database {
     #[tokio::test]
     async fn a_stale_advance_whose_lease_was_taken_over_stops_at_renewal() {
         let directory = crate::support::TempDir::new("workflows-fenced-renewal");
-        let app = fenced_app(&directory);
+        let (app, id) = start_fenced_run(&directory).await;
         let gate = app.resolve::<TakeoverGate>().await;
-
-        let id = app
-            .scope(async || {
-                migrate_queue(&db::default_connection()?).await?;
-
-                FencedRun.start().await
-            })
-            .await
-            .unwrap();
-
-        let first_worker = {
-            let app = app.clone();
-            tokio::spawn(async move {
-                app.command("queue:work --max-jobs=1 --stop-when-empty")
-                    .await
-                    .assert_successful();
-            })
-        };
-        gate.first_entered.notified().await;
-
-        app.scope(async || {
-            let expired = laravel::time::Timestamp::from_second(1_000_000_000).unwrap();
-            db::table("workflow_runs")
-                .filter(db::col("id").eq(id.to_string()))
-                .update(db::values! { leased_until: expired })
-                .await
-        })
-        .await
-        .unwrap();
-        app.command("workflow:recover").await.assert_successful();
-
-        let second_worker = {
-            let app = app.clone();
-            tokio::spawn(async move {
-                app.command("queue:work --max-jobs=1 --stop-when-empty")
-                    .await
-                    .assert_successful();
-            })
-        };
-        gate.second_entered.notified().await;
+        let (first_worker, second_worker) = take_over_lease(&app, id, &gate).await;
 
         // Jump past the 20s renewal period, then resume real time so SQLite queries don't time out...
         tokio::time::pause();

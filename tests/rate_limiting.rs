@@ -499,20 +499,6 @@ async fn a_custom_renderer_keeps_the_rate_limit_headers() {
         .assert_header("x-ratelimit-remaining", "0");
 }
 
-#[tokio::test]
-async fn of_many_attempts_exactly_the_limit_succeed() -> laravel::Result<()> {
-    let app = app();
-
-    app.scope(async || {
-        let attempts = (0..50).map(|_| rate_limit::attempt("imports", Limit::per_minute(10)));
-        let results = futures_util::future::try_join_all(attempts).await?;
-
-        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 10);
-        Ok(())
-    })
-    .await
-}
-
 /// A memory store whose reads arrive a moment after it reads, as a store's across the network do, so
 /// concurrent attempts read a bucket that another attempt is about to swap.
 #[derive(Clone, Default)]

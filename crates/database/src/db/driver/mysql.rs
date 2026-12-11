@@ -320,26 +320,21 @@ impl MySqlConn {
         params: &[Value<'static>],
         persistent: bool,
     ) -> Result<(Statement, bool), DatabaseError> {
-        let prepared_sql = rewrite_vector_placeholders(sql, params);
-        if persistent && self.statements.is_enabled() {
-            if let Some(stmt) = self.statements.get(sql, params) {
-                return Ok((stmt.clone(), true));
-            }
-            let stmt = match self.conn.prep(prepared_sql.as_ref()).await {
-                Ok(stmt) => stmt,
-                Err(error) => return Err(self.record_error(error)),
-            };
-            if let Some(evicted) = self.statements.insert(sql, params, stmt.clone()) {
-                let _ = self.conn.close(evicted).await;
-            }
-            return Ok((stmt, true));
+        let cached = persistent && self.statements.is_enabled();
+        if cached && let Some(stmt) = self.statements.get(sql, params) {
+            return Ok((stmt.clone(), true));
         }
 
-        let stmt = match self.conn.prep(prepared_sql.as_ref()).await {
-            Ok(stmt) => stmt,
-            Err(error) => return Err(self.record_error(error)),
-        };
-        Ok((stmt, false))
+        let prepared_sql = rewrite_vector_placeholders(sql, params);
+        let stmt = self
+            .conn
+            .prep(prepared_sql.as_ref())
+            .await
+            .map_err(|error| self.record_error(error))?;
+        if cached && let Some(evicted) = self.statements.insert(sql, params, stmt.clone()) {
+            let _ = self.conn.close(evicted).await;
+        }
+        Ok((stmt, cached))
     }
 
     fn record_error(&mut self, error: MyError) -> DatabaseError {
@@ -814,81 +809,36 @@ fn rewrite_vector_placeholders<'a>(sql: &'a str, params: &[Value<'static>]) -> C
 
     let bytes = sql.as_bytes();
     let mut out = String::with_capacity(sql.len() + 16);
+    let mut start = 0;
     let mut i = 0;
-    let mut param_index = 0;
+    let mut params = params.iter();
     while i < bytes.len() {
-        match bytes[i] {
-            b'\'' | b'"' => {
+        match &bytes[i..] {
+            [b'\'' | b'"' | b'`', ..] => {
                 let quote = bytes[i];
-                let start = i;
-                i += 1;
-                while i < bytes.len() {
-                    if bytes[i] == b'\\' {
-                        i = (i + 2).min(bytes.len());
-                    } else if bytes[i] == quote {
-                        i += 1;
-                        if bytes.get(i) == Some(&quote) {
-                            i += 1;
-                        } else {
-                            break;
-                        }
-                    } else {
-                        i += 1;
-                    }
-                }
-                out.push_str(&sql[start..i]);
+                i = crate::db::sanitize::string_end(bytes, i, quote, quote != b'`').unwrap_or(sql.len());
             }
-            b'`' => {
-                let start = i;
-                i += 1;
-                while i < bytes.len() {
-                    if bytes[i] == b'`' {
-                        i += 1;
-                        if bytes.get(i) == Some(&b'`') {
-                            i += 1;
-                        } else {
-                            break;
-                        }
-                    } else {
-                        i += 1;
-                    }
-                }
-                out.push_str(&sql[start..i]);
-            }
-            b'-' if bytes.get(i + 1) == Some(&b'-') => {
-                let start = i;
+            [b'-', b'-', ..] | [b'#', ..] => {
                 i += sql[i..].find('\n').unwrap_or(sql.len() - i);
-                out.push_str(&sql[start..i]);
             }
-            b'#' => {
-                let start = i;
-                i += sql[i..].find('\n').unwrap_or(sql.len() - i);
-                out.push_str(&sql[start..i]);
-            }
-            b'/' if bytes.get(i + 1) == Some(&b'*') => {
-                let start = i;
+            [b'/', b'*', ..] => {
                 i = match sql[i + 2..].find("*/") {
                     Some(end) => i + 2 + end + 2,
                     None => sql.len(),
                 };
-                out.push_str(&sql[start..i]);
             }
-            b'?' => {
-                if matches!(params.get(param_index), Some(Value::Vector(_))) {
+            [b'?', ..] => {
+                if matches!(params.next(), Some(Value::Vector(_))) {
+                    out.push_str(&sql[start..i]);
                     out.push_str("UNHEX(?)");
-                } else {
-                    out.push('?');
+                    start = i + 1;
                 }
-                param_index += 1;
                 i += 1;
             }
-            _ => {
-                let ch_len = sql[i..].chars().next().map_or(1, char::len_utf8);
-                out.push_str(&sql[i..i + ch_len]);
-                i += ch_len;
-            }
+            _ => i += 1,
         }
     }
+    out.push_str(&sql[start..]);
     Cow::Owned(out)
 }
 
