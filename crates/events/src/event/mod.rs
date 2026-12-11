@@ -226,10 +226,11 @@ type Call = Box<dyn Fn(Payload) -> BoxFuture<'static, Result<()>> + Send + Sync>
 
 struct Registered {
     call: Call,
-    #[cfg_attr(
-        not(feature = "database"),
-        expect(dead_code, reason = "only transactions hold listeners until the commit")
-    )]
+    /// The event's type name, which `event:list` shows.
+    event: &'static str,
+    /// The listener's type name, which `event:list` shows.
+    listener: &'static str,
+    queued: bool,
     at_dispatch: bool,
 }
 
@@ -269,7 +270,7 @@ impl Dispatcher {
         E: Send + Sync + 'static,
         H: Listener<E, Args>,
     {
-        self.register(listener, false)
+        self.register(listener, type_name::<H>(), false, H::__QUEUED)
     }
 
     /// Append a listener that runs as soon as the event is dispatched, and return `self` for more
@@ -294,17 +295,17 @@ impl Dispatcher {
         E: Send + Sync + 'static,
         H: Listener<E, Args>,
     {
-        self.register(listener, true)
+        self.register(listener, type_name::<H>(), true, H::__QUEUED)
     }
 
     /// Append a queued listener by its type, as `#[listener(queued)]` discovery does, since a
     /// listener struct may have fields its registration can't fill.
     #[doc(hidden)]
     pub fn __listen_queued<L: QueuedListener>(&mut self) -> &mut Self {
-        self.listen(queued::push::<L>)
+        self.register(queued::push::<L>, type_name::<L>(), false, true)
     }
 
-    fn register<E, Args, H>(&mut self, listener: H, at_dispatch: bool) -> &mut Self
+    fn register<E, Args, H>(&mut self, listener: H, name: &'static str, at_dispatch: bool, queued: bool) -> &mut Self
     where
         E: Send + Sync + 'static,
         H: Listener<E, Args>,
@@ -319,10 +320,13 @@ impl Dispatcher {
                 listener.call(Event(event)).await
             })
         });
-        self.listeners
-            .entry(TypeId::of::<E>())
-            .or_default()
-            .push(Registered { call, at_dispatch });
+        self.listeners.entry(TypeId::of::<E>()).or_default().push(Registered {
+            call,
+            event: type_name::<E>(),
+            listener: name,
+            queued,
+            at_dispatch,
+        });
 
         self
     }
@@ -600,6 +604,10 @@ pub trait Listener<E, Args>: Send + Sync + 'static {
     ///
     /// Fails when a service can't be resolved, or returns the listener's error.
     fn call(&self, event: Event<E>) -> impl Future<Output = Result<()>> + Send;
+
+    /// Whether the listener pushes a queued job, which `event:list` shows.
+    #[doc(hidden)]
+    const __QUEUED: bool = false;
 }
 
 macro_rules! listener {
@@ -642,7 +650,45 @@ pub struct __AtDispatch {
 }
 inventory::collect!(__AtDispatch);
 
-#[cfg(feature = "database")]
+/// A registered listener, as [`DispatcherInternals::listing`] returns it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Listed {
+    pub event: &'static str,
+    pub listener: &'static str,
+    /// Whether the listener runs inside the dispatching transaction.
+    pub at_dispatch: bool,
+    /// Whether the listener pushes a queued job.
+    pub queued: bool,
+}
+
+/// What Laravel's own crates inspect on a [`Dispatcher`].
+///
+/// The `laravel` crate doesn't export this trait, so applications can't call these methods.
+pub trait DispatcherInternals {
+    /// Each registered listener, grouped by event in order of the events' names, for `event:list`.
+    fn listing(&self) -> Vec<Listed>;
+}
+
+impl DispatcherInternals for Dispatcher {
+    fn listing(&self) -> Vec<Listed> {
+        let mut listed: Vec<Listed> = self
+            .listeners
+            .iter()
+            .flat_map(|(id, listeners)| {
+                listeners.iter().map(|listener| Listed {
+                    event: listener.event,
+                    listener: listener.listener,
+                    at_dispatch: listener.at_dispatch || runs_at_dispatch(*id),
+                    queued: listener.queued,
+                })
+            })
+            .collect();
+        // A stable sort keeps each event's listeners in registration order.
+        listed.sort_by_key(|listed| listed.event);
+        listed
+    }
+}
+
 fn runs_at_dispatch(id: TypeId) -> bool {
     static EVENTS: std::sync::LazyLock<HashSet<TypeId>> = std::sync::LazyLock::new(|| {
         inventory::iter::<__AtDispatch>
