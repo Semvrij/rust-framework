@@ -71,7 +71,7 @@ pub trait ServiceProvider: Send + Sync + 'static {
     ///
     /// Added providers run right after this provider in every phase (`config`, `register`, and
     /// `boot`), in the order they are added, and may register additional providers themselves.
-    /// Each provider type is registered once; subsequent additions of the same type are ignored.
+    /// An added provider is skipped when a provider of the same type is already registered.
     /// All registered providers appear in [`Application::providers`](super::Application::providers).
     ///
     /// ```
@@ -257,23 +257,27 @@ impl Providers {
         self.0.extend(providers.0);
     }
 
-    /// The providers with the providers that each one adds right after it, deduplicated by type.
+    /// The providers with the providers that each one adds right after it. Every provider the
+    /// application adds is kept, and an added provider is skipped when its type is already present.
     pub(super) fn expand(self) -> Self {
         let mut expanded = Self::default();
-        let mut seen = HashSet::new();
-        self.expand_into(&mut expanded, &mut seen);
+        let mut seen: HashSet<TypeId> = self.0.iter().map(|provider| provider.type_id).collect();
+        for provider in self.0 {
+            provider.expand_into(&mut expanded, &mut seen);
+        }
         expanded
     }
+}
 
-    fn expand_into(self, expanded: &mut Self, seen: &mut HashSet<TypeId>) {
-        for provider in self.0 {
-            if !seen.insert(provider.type_id) {
-                continue;
+impl Provider {
+    fn expand_into(self, expanded: &mut Providers, seen: &mut HashSet<TypeId>) {
+        let mut added = Providers::default();
+        self.provider.providers(&mut added);
+        expanded.0.push(self);
+        for provider in added.0 {
+            if seen.insert(provider.type_id) {
+                provider.expand_into(expanded, seen);
             }
-            let mut added = Self::default();
-            provider.provider.providers(&mut added);
-            expanded.0.push(provider);
-            added.expand_into(expanded, seen);
         }
     }
 }

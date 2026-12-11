@@ -132,7 +132,7 @@ impl ServiceProvider for MonitoringServiceProvider {
 }
 ```
 
-Consuming applications only need to register `MonitoringServiceProvider` in `src/app.rs`. Laravel collects every added provider before configuration runs, then invokes each added provider's `config`, `register`, and `boot` methods right after its parent's, in the order they were added. Child providers may register additional providers too, and `app.providers()` lists every registered provider in execution order. Each provider type is registered once, so if two packages bundle the same shared provider, Laravel runs it only once.
+Consuming applications only need to register `MonitoringServiceProvider` in `src/app.rs`. Laravel collects every added provider before configuration runs, then invokes each added provider's `config`, `register`, and `boot` methods right after its parent's, in the order they were added. Child providers may register additional providers too, and `app.providers()` lists every registered provider in execution order. Laravel skips an added provider whose type is already registered, so if two packages bundle the same shared provider, or the application registers it too, it runs only once.
 
 <a name="custom-registrar-builders"></a>
 ### Custom registrar builders
