@@ -97,8 +97,31 @@ pub fn deserialize_passwords<T: DeserializeOwned>(value: &InputValue) -> (Result
     read(Slot::Value(value))
 }
 
-pub fn deserialize_value<T: DeserializeOwned>(value: &InputValue) -> Result<T, Message> {
-    first_error(decode_slot::<T>(Slot::Value(value), DecodeMode::SingleError)).0
+impl InputValue {
+    /// Decodes this field using Laravel's request input conversions without running validation rules.
+    ///
+    /// ```
+    /// use laravel::validation::InputValue;
+    /// use serde::Deserialize;
+    /// use serde_json::json;
+    ///
+    /// #[derive(Deserialize)]
+    /// struct Item {
+    ///     quantity: u32,
+    /// }
+    ///
+    /// let value = InputValue::from(json!({ "quantity": "3" }));
+    /// let item = value.deserialize::<Item>().unwrap();
+    ///
+    /// assert_eq!(item.quantity, 3);
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns the first decoding error as a message you can pass to [`Field::reject`](super::Field::reject).
+    pub fn deserialize<T: DeserializeOwned>(&self) -> Result<T, Message> {
+        first_error(decode_slot::<T>(Slot::Value(self), DecodeMode::SingleError)).0
+    }
 }
 
 pub fn deserialize_value_with_passwords<T: DeserializeOwned>(
@@ -240,7 +263,7 @@ fn check_special_key<K>(key: &str) -> Result<(), Failure> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DecodeMode {
-    /// Stop after the first reading (callers that only report one error, such as `deserialize_value`).
+    /// Stop after the first reading for callers that only report one error.
     SingleError,
     /// Collect all decode errors and password paths, discarding `T` once any error occurs.
     AllErrors,
@@ -2125,7 +2148,7 @@ mod tests {
 
         CALLS.store(0, Ordering::Relaxed);
         let value = InputValue::from(json!({}));
-        let err = deserialize_value::<CountingPair>(&value).unwrap_err();
+        let err = value.deserialize::<CountingPair>().unwrap_err();
         assert_eq!(err.default_message("first"), "The first field is required.");
         assert_eq!(CALLS.load(Ordering::Relaxed), 1);
     }

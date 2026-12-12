@@ -22,6 +22,7 @@
 - [Stateless authentication](#request-guards)
     - [Fallback guards](#fallback-guards)
     - [Optional authentication](#optional-authentication)
+- [Events](#events)
 - [Testing](#testing)
 
 <a name="introduction"></a>
@@ -174,30 +175,26 @@ Laravel hashes passwords using Bcrypt. When you raise `BCRYPT_ROUNDS`, `attempt`
 <a name="throttling-login-attempts"></a>
 ### Throttling login attempts
 
-Throttle your login handler so an attacker can't try thousands of passwords a minute. Extract `ValidRequest<Login>` so you have the client's IP address, count the attempt with `rate_limit::attempt` before you check the password, and [clear the count](rate-limiting.md#clearing-attempts) once the user signs in:
+To limit how often someone can guess a user's password, call `throttle` on the login attempt. For example, this handler allows five attempts per minute for each combination of email address and [client IP address](middleware.md#trusting-proxies):
 
 ```rust
 use laravel::auth::Auth;
 use laravel::prelude::*;
-use laravel::rate_limit::{self, Limit};
-use laravel::validation::ValidRequest;
+use laravel::rate_limit::Limit;
 
-pub async fn login(auth: Auth<User>, login: ValidRequest<Login>) -> laravel::Result<Redirect> {
-    let limit = Limit::per_minute(5);
-
-    let key = format!("login:{}|{}", login.email.ascii().to_lowercase(), login.request().ip());
-
-    rate_limit::attempt(&key, limit).await??;
-
-    auth.attempt(&login.email, &login.password)
-        .remember(login.remember)
+pub async fn login(auth: Auth<User>, form: Valid<Login>) -> laravel::Result<Redirect> {
+    auth.attempt(&form.email, &form.password)
+        .remember(form.remember)
+        .throttle(Limit::per_minute(5))
         .await?;
-
-    rate_limit::clear(&key).await?;
 
     Ok(Redirect::intended(dashboard::show, ()))
 }
 ```
+
+Laravel counts each attempt before checking the password and clears the count when the user logs in. If the user reaches the limit, the next attempt returns a validation error on the login field telling them how many seconds to wait. In this example, the user gets one attempt back every 12 seconds.
+
+The limit ignores case and surrounding whitespace in the email address or username. If you'd like to choose your own key or return a `429` response instead, check out the rate limiting guide's section on [clearing attempts](rate-limiting.md#clearing-attempts).
 
 <a name="remembering-users"></a>
 ### Remembering users
@@ -211,6 +208,14 @@ auth.attempt(&form.email, &form.password)
 ```
 
 A remembered user receives an encrypted cookie that lasts 400 days. After their session expires, the cookie signs them back in automatically on their next visit.
+
+To check whether the current request signed the user in through their remember cookie rather than an existing session, call `via_remember`:
+
+```rust
+if auth.via_remember().await? {
+    // The user was authenticated from their remember cookie on this request...
+}
+```
 
 If your application needs remembered logins to expire sooner, set the cookie's lifetime with `remember_for` when you register the session guard in `src/app.rs`:
 
@@ -273,7 +278,7 @@ On PostgreSQL and SQLite, text comparisons are case-sensitive, so `Taylor@exampl
 <a name="handling-a-failed-login-yourself"></a>
 ### Handling a failed login yourself
 
-Internally, `attempt` calls `validate` followed by `login`. When you want custom behavior on failure, call both methods yourself: `validate` checks the email and password and returns `Option<User>` without signing the user in.
+If you want to handle a failed login yourself, call `validate` before `login`. The `validate` method checks the email and password and returns `Option<User>` without signing the user in.
 
 For example, suppose your `users` table has a nullable `suspended_at` column. This handler for the `Login` form [above](#attempting-a-login) logs failed attempts and informs suspended users why their account is locked:
 
@@ -517,7 +522,7 @@ pub struct ApiTokens;
 impl RequestGuard for ApiTokens {
     type User = User;
 
-    async fn user(&self, request: &Request) -> laravel::Result<Option<User>> {
+    async fn user(&self, request: &mut Request) -> laravel::Result<Option<User>> {
         let Some(token) = request.bearer_token() else {
             return Ok(None);
         };
@@ -539,7 +544,11 @@ route.middleware(Authenticate::via::<ApiTokens>()).group(|route| {
 });
 ```
 
-If the guard returns `None`, Laravel returns the same unauthenticated response as `Authenticate`: `401` for JSON requests, or a redirect to the login page for browser requests. Otherwise, `Authenticated<User>`, `Auth<User>`, and `request.user()` resolve to the authenticated user:
+If the guard returns `Ok(None)`, Laravel tries any fallback guards. By default, guests receive a `401` response for JSON requests or a redirect to the login page for browser requests. To send a bearer challenge instead, return `Err(laravel::abort(401).with_header("WWW-Authenticate", "Bearer"))`. An error stops authentication even if the route allows guests or has another guard.
+
+If your guard also loads the token's scopes, you may share them with the handler by calling `request.extensions_mut().insert(scopes)` before returning `Ok(Some(user))`. Only add scopes after you authenticate the user, since a fallback guard may authenticate someone else.
+
+Once the guard authenticates the request, `Authenticated<User>`, `Auth<User>`, and `request.user()` resolve to that user:
 
 ```rust
 use laravel::prelude::*;
@@ -586,6 +595,64 @@ route
     .get("/feed", feed::index)
     .middleware(Authenticate::via::<ApiTokens>().or_session().optional());
 ```
+
+<a name="events"></a>
+## Events
+
+You may want to record when a user logs in or notify them when they reset their password. Laravel provides the following [events](events.md) in `laravel::auth::events`. For events that carry a user, replace `U` with your user type, such as `LoggedIn<User>`:
+
+| Event | Dispatched when |
+| --- | --- |
+| `Registered<U>` | Your registration handler dispatches this event after creating an account. |
+| `LoginThrottled` | The login attempt exceeds the limit set by `throttle`. |
+| `AttemptingLogin` | `attempt` is about to check the credentials. |
+| `CredentialsValidated<U>` | `attempt` or `validate` finds the credentials valid, before the user is logged in. |
+| `LoginFailed<U>` | `attempt` fails because the credentials are wrong. |
+| `LoggedIn<U>` | `login` or `attempt` logs a user in, or a "remember me" cookie logs them back in. |
+| `UserAuthenticated<U>` | A request loads its user from the session, and after `login` or `attempt` logs a user in. |
+| `LoggedOut<U>` | `logout` logs a user out. |
+| `CurrentDeviceLoggedOut<U>` | `logout_current_device` logs a user out, or a session stops logging its user in because they changed their password elsewhere. |
+| `OtherDevicesLoggedOut<U>` | `update_password` logs a user out of their other devices. |
+| `PasswordResetLinkSent<U>` | Laravel queues the reset email or your custom sender succeeds. |
+| `PasswordReset<U>` | `Passwords::reset` resets a password using a valid token. |
+| `EmailVerified<U>` | `EmailVerification::verify` verifies a previously unverified address. |
+
+For example, if you've added a `last_login_at` column to your `users` table and `User` model, you may define a [listener](events.md#defining-listeners) in `src/listeners/` to update it each time a user logs in:
+
+```rust
+use laravel::auth::events::LoggedIn;
+use laravel::event::{Event, listener};
+use laravel::model::update;
+
+use crate::models::User;
+
+#[listener]
+pub async fn record_last_login(event: Event<LoggedIn<User>>) -> laravel::Result<()> {
+    let mut user = event.user.clone();
+
+    update!(user { last_login_at: laravel::now() }).await?;
+
+    Ok(())
+}
+```
+
+`LoggedIn` includes `event.remember`, which is `true` when a "remember me" cookie logged the user back in.
+
+`AttemptingLogin`, `LoginFailed`, and `LoginThrottled` include `event.login`, the email address or other login the user entered, but never the password. On `LoginFailed`, `event.user` contains the matching user or `None` if the provider found no match.
+
+A throttled attempt fires `LoginThrottled` instead of `AttemptingLogin` and `LoginFailed`. Its `ip` and `retry_after` fields tell you which client reached the limit and how long they must wait.
+
+Laravel [reports](errors.md#reporting-errors) listener errors without interrupting authentication, even when listeners run [after a transaction commits](events.md#database-transactions). If the transaction rolls back, Laravel discards the pending events.
+
+Your application decides when a user has registered. In the [sign-up handler](#logging-in-a-user-you-already-have), you may dispatch `Registered` after creating the user and before calling `login`. Like other events you [dispatch yourself](events.md), this call returns listener errors to your application:
+
+```rust
+use laravel::auth::events::Registered;
+
+laravel::event::dispatch(Registered { user: user.clone() }).await?;
+```
+
+Authenticating a user with a [request guard](#request-guards) or setting a user with `acting_as` in a test doesn't fire login events.
 
 <a name="testing"></a>
 ## Testing

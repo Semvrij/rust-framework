@@ -575,6 +575,9 @@ impl VisitMut for RouteModels {
             _ => None,
         };
         let parameter = match call.args.iter().collect::<Vec<_>>()[..] {
+            [] => model
+                .as_ref()
+                .map(|ty| quote!(<#ty as ::laravel::routing::RouteModel>::PARAMETER)),
             [
                 Expr::Lit(syn::ExprLit {
                     lit: syn::Lit::Str(parameter),
@@ -617,20 +620,25 @@ fn parse_ignore(input: ParseStream<'_>, typed: Option<&syn::ExprPath>) -> syn::R
         syn::parenthesized!(content in input);
         arguments = strings(&content)?;
     }
-    let (ignore, column) = match (source.to_string().as_str(), &model, arguments.as_slice()) {
-        ("user", None, []) => (quote!(.ignore_user()), None),
-        ("user", None, [column]) => (quote!(.ignore_user()), Some(column)),
-        ("route", None, [parameter]) if typed.is_some() && !parameter.value().is_empty() => {
-            let typed = typed.expect("checked above");
-            (quote!(.__ignore_route_of(#typed, #parameter)), None)
-        }
-        ("route", None, _) => {
+    let (ignore, column) = match (source.to_string().as_str(), &model, typed, arguments.as_slice()) {
+        ("user", None, _, []) => (quote!(.ignore_user()), None),
+        ("user", None, _, [column]) => (quote!(.ignore_user()), Some(column)),
+        ("route", None, Some(typed), []) => (quote!(.__ignore_route_of(#typed, ::core::option::Option::None)), None),
+        ("route", None, Some(typed), [parameter]) if !parameter.value().is_empty() => (
+            quote!(.__ignore_route_of(#typed, ::core::option::Option::Some(#parameter))),
+            None,
+        ),
+        ("route", None, None, _) => {
             return Err(syn::Error::new(
                 source.span(),
                 "name the model that the route parameter binds, as in `route::<Team>(\"team\")`",
             ));
         }
-        ("route", Some(model), [parameter]) if !parameter.value().is_empty() => {
+        ("route", Some(model), _, []) => (
+            quote!(.ignore_route::<#model>(<#model as ::laravel::routing::RouteModel>::PARAMETER)),
+            None,
+        ),
+        ("route", Some(model), _, [parameter]) if !parameter.value().is_empty() => {
             (quote!(.ignore_route::<#model>(#parameter)), None)
         }
         _ => return Err(expected(source.span())),

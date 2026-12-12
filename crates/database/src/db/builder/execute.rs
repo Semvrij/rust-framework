@@ -120,6 +120,16 @@ impl Execution {
     }
 }
 
+#[track_caller]
+fn require_row<T>(query: impl Future<Output = Result<Option<T>>>) -> impl Future<Output = Result<T>> {
+    let location = Location::caller();
+    async move {
+        query
+            .await?
+            .ok_or_else(|| crate::Error::from(RecordNotFound).at(location))
+    }
+}
+
 impl Builder {
     /// Run the query and map every row with [`FromRow`].
     ///
@@ -158,6 +168,23 @@ impl Builder {
         async move { query.select_one_as::<T>().await }
     }
 
+    /// Return the first matching row or a 404 error.
+    ///
+    /// ```no_run
+    /// # async fn example() -> laravel::Result<()> {
+    /// # use laravel::db::{self, col};
+    /// # #[derive(db::FromRow)] struct User { id: i64 }
+    /// let user: User = db::table("users").filter(col("active").eq(true)).first_or_fail().await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    /// Fails with [`RecordNotFound`] when no row matches. Propagates errors from [`first`](Self::first).
+    #[track_caller]
+    pub fn first_or_fail<T: FromRow>(&self) -> impl Future<Output = Result<T>> + use<T> {
+        require_row(self.first())
+    }
+
     /// Run the query and return the row whose `id` column equals `id`, or `None` when no row has
     /// that `id`.
     ///
@@ -178,6 +205,26 @@ impl Builder {
         query.filter.push(col("id").eq(id));
         let query = self.prepare(Statement::Select(&query));
         Box::pin(async move { query.select_one_as::<T>().await })
+    }
+
+    /// Return the matching row with the given `id` or a 404 error.
+    ///
+    /// ```no_run
+    /// # async fn example() -> laravel::Result<()> {
+    /// # use laravel::db;
+    /// # #[derive(db::FromRow)] struct User { id: i64 }
+    /// let user: User = db::table("users").find_or_fail(42).await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    /// Fails with [`RecordNotFound`] when no row matches. Propagates errors from [`find`](Self::find).
+    #[track_caller]
+    pub fn find_or_fail<T: FromRow + Send + 'static>(
+        &self,
+        id: impl IntoExpr,
+    ) -> impl Future<Output = Result<T>> + 'static {
+        require_row(self.find(id))
     }
 
     /// Run the query and return the only matching row.

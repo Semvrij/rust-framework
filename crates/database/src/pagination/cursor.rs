@@ -603,9 +603,10 @@ mod query {
             .iter()
             .map(|order| order.expr.clone().order(direction(order)))
             .collect();
-        query.select.offset = None;
 
-        query.limit(per_page.saturating_add(1).min(super::super::MAX_ROWS))
+        query
+            .without_offset()
+            .limit(per_page.saturating_add(1).min(super::super::MAX_ROWS))
     }
 
     /// The rows past `cursor` in the order: those past its first column's value, or equal to it and

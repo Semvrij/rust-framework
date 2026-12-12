@@ -47,8 +47,8 @@ pub use laravel_core::db::{AssertSqlSafe, SqlSafeStr, SqlStr};
 pub use self::builder::{
     Builder, Condition, Direction, Expr, InOrderOfColumn, IntoColumn, IntoCondition, IntoExpr, IntoList, IntoRows,
     IntoSelections, IntoUpdates, MultipleRecordsFound, Order, OrderColumn, Raw, RecordNotFound, Search, Selection,
-    Source, Sql, Values, Vector, all, any, col, excluded, exists, expr, random, search, sub, table, union, union_all,
-    vector,
+    Source, Sql, Values, Vector, all, any, any_present, col, excluded, exists, expr, random, search, sub, table, union,
+    union_all, vector,
 };
 /// What the framework's search crate reads from conditions, orders, and queries. `laravel`
 /// doesn't export them.
@@ -627,4 +627,36 @@ pub fn listen(callback: impl Fn(&QueryInfo) + Send + Sync + 'static) {
 /// Panics outside an application context.
 pub async fn using_connection<F: Future>(name: impl Into<String>, future: F) -> F::Output {
     manager().using_connection(name, future).await
+}
+
+/// Run pending migrations on the default connection and return how many ran.
+///
+/// If no migration has run yet, Laravel loads the connection's schema dump first. Migrations
+/// already in the dump don't count toward the total. Use [`using_connection`] to migrate a
+/// named connection.
+///
+/// ```no_run
+/// # async fn start(app: laravel::Application) -> laravel::Result<()> {
+/// app.scope(laravel::db::migrate).await?;
+/// app.serve("0.0.0.0:8000").await?;
+/// # Ok(()) }
+/// ```
+///
+/// Unlike the `migrate` command, this function never prompts for confirmation or creates a
+/// missing PostgreSQL or MySQL database. Only one process should run migrations at a time.
+///
+/// # Errors
+///
+/// Returns an error if Laravel can't resolve the connection, load the dump, or run a migration.
+///
+/// # Panics
+///
+/// Panics outside an application context.
+pub async fn migrate() -> Result<usize> {
+    let migrations = crate::container::built::<Migrations>("laravel::db::migrate()");
+    let connection = default_connection()?;
+    let dumps = crate::resolve::<SchemaDumps>().await?;
+    let dump = dumps.for_connection(connection.name(), &connection.base_path())?;
+
+    migrations.apply(connection, dump.as_ref()).await
 }

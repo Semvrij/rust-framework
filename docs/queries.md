@@ -82,7 +82,9 @@ let users: Vec<User> = active.order_by("id").limit(20).get().await?;
 | --- | --- |
 | `get::<T>()` | Every row, as `Vec<T>` |
 | `first::<T>()` | The first row, or `None` |
+| `first_or_fail::<T>()` | The first row, or a `404` if no row matches |
 | `find::<T>(id)` | The row whose `id` column equals `id`, or `None` |
+| `find_or_fail::<T>(id)` | The row with the given `id`, or a `404` if no row matches |
 | `sole::<T>()` | The only matching row. Fails with a `404` when no row matches, and a `500` when several do |
 | `value::<T>(column)` | One column of the first row, or `None` |
 | `pluck::<T>(column)` | One column of every row, as `Vec<T>` |
@@ -104,14 +106,23 @@ let titles: Vec<String> = db::table("posts")
     .await?;
 ```
 
-To turn a missing row into a `404` response, use `or_abort` from the prelude:
+If the page needs a particular row, use `find_or_fail` to look it up by ID. When the row is missing, Laravel returns a `404` response:
 
 ```rust
 pub async fn show(Params(id): Params<i64>) -> laravel::Result<Json<User>> {
-    let user: User = db::table("users").find(id).await?.or_abort(404)?;
+    let user: User = db::table("users").find_or_fail(id).await?;
 
     Ok(Json(user))
 }
+```
+
+To return a `404` when no row matches another condition, use `first_or_fail`:
+
+```rust
+let user: User = db::table("users")
+    .filter(col("email").eq("taylor@laravel.com"))
+    .first_or_fail()
+    .await?;
 ```
 
 You may also decode rows into a tuple, matching the selected columns in order. For example, you can select two columns as pairs and collect them into a `HashMap`:
@@ -292,32 +303,32 @@ where "published" = $1
 
 Multiple `filter` calls are combined with `and`, and each call is wrapped in its own parentheses in the generated SQL. Because each call is isolated this way, an `or` (`|`) inside one `filter` call will never bypass constraints added by another `filter` call.
 
-A condition is a value, so you may name it, pass it to a function, and build it in a loop. `db::any` and `db::all` combine a list of conditions, and `filter` skips `None` values, which is handy when building search forms with optional filters:
+A condition is a value, so you may name it, pass it to a function, and build it in a loop. To match any condition in a list, use `db::any`. To match every condition, use `db::all`.
+
+On a search form, you usually want to skip fields the user left blank. `eq_if_some` and `contains_if_some` apply `eq` and `contains` only when you supply a value. For `None`, they return `None`, which `filter` skips.
+
+For example, this handler reads its filters from the [query string](requests.md#query-string-input). A request to `/users?role=admin&name=Taylor` finds admins whose names contain "Taylor". If you supply both a name and an email address, `db::any_present` joins those conditions with `or`. If you supply neither, Laravel filters only by role:
 
 ```rust
-use laravel::db::{self, Condition, col};
+use laravel::db::{self, col};
 use laravel::prelude::*;
 
-#[laravel::input]
-#[validate(anyone)]
+#[laravel::query]
 pub struct UserSearch {
     role: Option<String>,
     name: Option<String>,
     email: Option<String>,
 }
 
-pub async fn index(search: Valid<UserSearch>) -> laravel::Result<Json<Vec<User>>> {
-    let terms: Vec<Condition> = [
-        search.name.as_deref().map(|name| col("name").contains(name)),
-        search.email.as_deref().map(|email| col("email").contains(email)),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-
+pub async fn index(
+    Query(search): Query<UserSearch>,
+) -> laravel::Result<Json<Vec<User>>> {
     let users = db::table("users")
-        .filter(search.role.as_deref().map(|role| col("role").eq(role)))
-        .when(!terms.is_empty(), |query| query.filter(db::any(terms)))
+        .filter(col("role").eq_if_some(search.role))
+        .filter(db::any_present([
+            col("name").contains_if_some(search.name),
+            col("email").contains_if_some(search.email),
+        ]))
         .get()
         .await?;
 
@@ -325,7 +336,7 @@ pub async fn index(search: Valid<UserSearch>) -> laravel::Result<Json<Vec<User>>
 }
 ```
 
-The handler checks for an empty list before it filters, because `db::any` of no conditions matches no rows, while an empty search form should show everyone. `db::all` of no conditions matches every row.
+An empty search form shows everyone. In contrast, `db::any` with no conditions matches no rows. `db::all` with no conditions matches every row.
 
 <a name="lists-and-ranges"></a>
 ### Lists and ranges
@@ -604,6 +615,14 @@ db::table("users").order_by("id").for_page(3, 15); // limit 15 offset 30
 ```
 
 To read the current page from the request and generate pagination links automatically, use `paginate` instead. To learn more, check out the [Pagination](pagination.md) guide.
+
+To remove a limit or offset that a query already has, such as one set by a shared helper, call `without_limit` or `without_offset`:
+
+```rust
+let page = db::table("users").order_by("id").for_page(3, 15);
+
+let every_user = page.without_limit().without_offset();
+```
 
 <a name="conditional-clauses"></a>
 ## Conditional clauses

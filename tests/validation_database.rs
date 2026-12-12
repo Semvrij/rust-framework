@@ -84,14 +84,21 @@ struct LabelIssue {
 #[derive(Deserialize, Validate)]
 #[validate(anyone)]
 struct TagIssue {
-    #[validate(each(exists(Label::id, filter = Label::project_id.eq(route::<Project>("project")))))]
+    #[validate(each(exists(Label::id, filter = Label::project_id.eq(route::<Project>()))))]
     label_ids: Vec<i64>,
 }
 
 #[derive(Deserialize, Validate)]
 #[validate(anyone)]
 struct TeamSettings {
-    #[validate(required, unique(Team::name, ignore = route("team")))]
+    #[validate(required, unique(Team::name, ignore = route))]
+    name: String,
+}
+
+#[derive(Deserialize, Validate)]
+#[validate(anyone)]
+struct RenameOrganization {
+    #[validate(required, unique(Team::name, ignore = route("organization")))]
     name: String,
 }
 
@@ -224,9 +231,10 @@ fn application(connection: ConnectionConfig) -> Application {
                     "/teams/{team}/settings",
                     |team: Team, Valid(form): Valid<TeamSettings>| async move { format!("{}: {}", team.id, form.name) },
                 );
-                route.put("/teams/{team}/rename", |Valid(form): Valid<TeamSettings>| async move {
-                    form.name
-                });
+                route.put(
+                    "/teams/{organization}/rename",
+                    |Valid(form): Valid<RenameOrganization>| async move { form.name },
+                );
             });
         })
         .create()

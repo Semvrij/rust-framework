@@ -394,7 +394,15 @@ fn struct_level_misuse_names_the_struct_settings() {
         ),
         (
             quote!(#[validate(trusted)]),
-            "unknown struct setting `trusted`; the struct takes `form = \"...\"`, `anyone`, `authenticated`, or `authorize(...)`",
+            "unknown struct setting `trusted`; the struct takes `form = \"...\"`, `anyone`, `authenticated`, `authorize(...)`, or `rules = Self::rules`",
+        ),
+        (
+            quote!(#[validate(rules = Self::rules)]),
+            "`rules` needs `anyone`, `authenticated`, or `authorize(...)` to say who may submit the input",
+        ),
+        (
+            quote!(#[validate(anyone, rules = Self::rules, rules = Self::other)]),
+            "the input already declares a rules function",
         ),
         (quote!(#[validate(required)]), "validation rules belong on input fields"),
         (quote!(#[validate(nested)]), "validation rules belong on input fields"),

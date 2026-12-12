@@ -786,7 +786,7 @@ impl<'a> Decoded<'a> {
                 _ => false,
             },
             InputKind::Object(exp_map) => match self {
-                Self::Duration(actual) => typed::deserialize_value::<Duration>(expected).ok() == Some(*actual),
+                Self::Duration(actual) => expected.deserialize::<Duration>().ok() == Some(*actual),
                 Self::Struct(s) => {
                     let null = InputValue::null();
                     for (name, field) in &s.fields {
@@ -1493,7 +1493,10 @@ fn project_set<'a, T: Project + DeserializeOwned + Eq + 'a>(
 
     for (pos, &entry) in entries.iter().enumerate() {
         let transformed = ctx.text_transform.map(|t| transform_input_value(entry, t));
-        let stored_item = typed::deserialize_value::<T>(transformed.as_ref().unwrap_or(entry))
+        let stored_item = transformed
+            .as_ref()
+            .unwrap_or(entry)
+            .deserialize::<T>()
             .ok()
             .and_then(|mut item| {
                 if T::HAS_TRANSFORM {
@@ -1513,9 +1516,8 @@ fn project_set<'a, T: Project + DeserializeOwned + Eq + 'a>(
                         T::HAS_TRANSFORM || (ctx.text_transform.is_some() && entry.as_str().is_none());
                     if check_collision {
                         let (first_entry, cached_first) = slot.get_mut();
-                        let first_pre =
-                            cached_first.get_or_insert_with(|| typed::deserialize_value::<T>(first_entry).ok());
-                        let current_pre = typed::deserialize_value::<T>(entry).ok();
+                        let first_pre = cached_first.get_or_insert_with(|| first_entry.deserialize::<T>().ok());
+                        let current_pre = entry.deserialize::<T>().ok();
                         if let (Some(first), Some(current)) = (first_pre.as_ref(), current_pre.as_ref())
                             && first != current
                         {

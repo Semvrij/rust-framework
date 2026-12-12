@@ -535,7 +535,12 @@ impl<T: DeserializeOwned + decoded::Project> FromInput for T {}
 ///   response that [`Authenticate`](crate::auth::Authenticate) gives: a redirect to the login page,
 ///   or a `401`.
 /// - `#[validate(authorize(PostPolicy::update, route("post")))]` calls a
-///   [policy](crate::auth::policy) method with the records that the route parameters name.
+///   [policy](crate::auth::policy) method with the records that the route parameters name. Use
+///   `route` instead of `route("post")` to infer the parameter from the policy argument's type.
+///   For `#[model]` types, Laravel uses the struct's name in snake case.
+///
+/// Add `rules = Self::rules` to any of these attributes to call an inherent method with the
+/// signature of [`rules`](Self::rules), as in `#[validate(authenticated, rules = Self::rules)]`.
 ///
 /// [`authorize`](Self::authorize) runs first, and when it returns `false`, the request fails with a
 /// `403`. Then the request decodes into `Self`, and [`rules`](Self::rules) receives `&self` and the

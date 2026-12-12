@@ -4,7 +4,7 @@ use laravel::auth::{Access, Auth, Authenticatable, Authenticated, Authorizable, 
 use laravel::hash::PasswordHash;
 use laravel::routing::{Bound, RouteModel};
 use laravel::testing::prelude::*;
-use laravel::validation::{Valid, Validate};
+use laravel::validation::{Rule, Rules, Valid, Validate};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -134,14 +134,22 @@ struct UpdatePost {
 }
 
 #[derive(Deserialize, Validate)]
-#[validate(authorize(PostPolicy::move_to, route("post"), route("category")))]
+#[validate(authorize(PostPolicy::move_to, route, route("destination")))]
 struct MovePost {}
 
 #[derive(Deserialize, Validate)]
-#[validate(authenticated)]
+#[validate(authenticated, rules = Self::rules)]
 struct UpdateName {
     #[validate(required)]
     name: String,
+}
+
+impl UpdateName {
+    async fn rules(&self, request: &Request, rules: Rules) -> laravel::Result<Rules> {
+        let user = request.user::<User>().await?.expect("authorized before rules");
+
+        Ok(rules.field("name", [Rule::max_length(if user.is_admin { 50 } else { 10 })]))
+    }
 }
 
 async fn show(auth: Auth<User>, Bound(post): Bound<Post>) -> laravel::Result<String> {
@@ -183,7 +191,7 @@ fn app() -> Application {
                 route.get("/posts/{post}", show);
                 route.put("/posts/{post}", update);
                 route.delete("/posts/{post}", destroy);
-                route.put("/posts/{post}/categories/{category}", move_post);
+                route.put("/posts/{post}/categories/{destination}", move_post);
                 route.put("/name", update_name);
                 route.scope_bindings().group(|route| {
                     route.get("/users/{user}/posts/{post}", |Bound(post): Bound<Post>| async move {
@@ -313,6 +321,11 @@ async fn authenticated_form_types_reject_guests_before_validating() {
         .await
         .assert_status(422)
         .assert_invalid(&["name"]);
+    app.put("/name")
+        .acting_as(&user(2))
+        .json(json!({ "name": "Taylor Otwell" }))
+        .await
+        .assert_invalid_messages(&[("name", "10 characters")]);
     app.put("/name")
         .acting_as(&user(2))
         .json(json!({ "name": "Taylor" }))

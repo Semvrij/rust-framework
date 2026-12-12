@@ -133,6 +133,28 @@ impl Request {
         })
     }
 
+    /// Finds the record using [`RouteModel::PARAMETER`]. For `#[model]` types, the parameter
+    /// is the struct's name in snake case, such as `{blog_post}` for `BlogPost`.
+    /// Use [`model`](Self::model) to name a different parameter.
+    ///
+    /// ```no_run
+    /// # use laravel::{http::Request, routing::RouteModel};
+    /// # async fn example<Post: RouteModel>(request: &Request) -> laravel::Result<()> {
+    /// let post: Post = request.bound().await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`model`](Self::model) does for [`RouteModel::PARAMETER`].
+    ///
+    /// # Panics
+    ///
+    /// Panics outside an application context.
+    pub async fn bound<T: RouteModel>(&self) -> Result<T> {
+        self.model(T::PARAMETER).await
+    }
+
     /// The record that a route parameter names, found with its
     /// [`RouteModel`](crate::routing::RouteModel) implementation:
     ///

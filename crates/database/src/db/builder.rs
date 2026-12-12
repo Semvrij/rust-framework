@@ -19,8 +19,8 @@ pub(crate) use self::compile::{Fragment, Parameters, render, search_language, sq
 pub use self::execute::{IntoRows, IntoUpdates, MultipleRecordsFound, RecordNotFound};
 pub use self::expr::{
     Condition, Direction, Expr, InOrderOfColumn, IntoColumn, IntoCondition, IntoExpr, IntoList, IntoSelections,
-    Operator, Order, OrderColumn, Raw, Search, Selection, Source, Values, Vector, all, any, col, excluded, exists,
-    expr, random, search, vector,
+    Operator, Order, OrderColumn, Raw, Search, Selection, Source, Values, Vector, all, any, any_present, col, excluded,
+    exists, expr, random, search, vector,
 };
 pub use self::internals::{BuilderInternals, ColumnTest, ConditionInternals, ExprInternals, OrderInternals, Test};
 pub(crate) use self::model::{Creates, Entries, InlineColumn, Loader, Timestamps};
@@ -626,6 +626,27 @@ impl<M> Builder<M> {
     /// Skip the first `offset` rows.
     pub const fn offset(mut self, offset: u64) -> Self {
         self.select.offset = Some(offset);
+        self
+    }
+
+    /// Remove the limit, so that the query returns every row after its offset, if it has one.
+    /// [`without_offset`](Self::without_offset) removes the offset. A later `limit` call sets a
+    /// new limit.
+    ///
+    /// ```
+    /// use laravel::db;
+    ///
+    /// let first_page = db::table("posts").order_by("id").for_page(1, 15);
+    /// let every_post = first_page.without_limit().without_offset();
+    /// ```
+    pub const fn without_limit(mut self) -> Self {
+        self.select.limit = None;
+        self
+    }
+
+    /// Remove the offset, so that the query starts at the first row again.
+    pub const fn without_offset(mut self) -> Self {
+        self.select.offset = None;
         self
     }
 

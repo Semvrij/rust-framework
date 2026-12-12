@@ -50,6 +50,8 @@
 //!
 //! To authenticate requests by something other than the session, such as an API key, implement
 //! [`RequestGuard`] and protect routes with [`Authenticate::via`].
+//!
+//! Listen for [events] when users log in, log out, reset passwords, or verify email addresses.
 
 mod passwords;
 pub mod social;
@@ -62,7 +64,7 @@ pub use laravel_http::auth::{__Page, __PageKind, __VerifiedUser, __authenticated
 pub use laravel_http::auth::{
     Ability, Access, Auth, AuthConfig, Authenticatable, Authenticate, AuthenticateVia, Authenticated, Authorizable,
     Decision, MustVerifyEmail, PendingAttempt, PendingLogin, RedirectIfAuthenticated, RememberToken, RequestGuard,
-    RequireVerifiedEmail, UserProvider, has_verified_email, page, policy,
+    RequireVerifiedEmail, UserProvider, events, has_verified_email, page, policy,
 };
 
 pub use self::passwords::{Passwords, ResetPasswordEmail};
