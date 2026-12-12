@@ -1068,6 +1068,7 @@ impl<E: Morph + Variant<N>, N: Model> IntoMorphParent<E> for &N {
     }
 }
 
+#[cfg(feature = "factories")]
 impl<E: Morph + Variant<N>, N: Model> IntoMorphParent<E> for super::Factory<N> {
     fn __morph_parent(self) -> MorphParent<E> {
         MorphParent::__of(self.__parent())

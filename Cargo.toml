@@ -82,7 +82,10 @@ name = "feature_names"
 path = "tests/feature_names.rs"
 
 [features]
-default = ["inertia", "minijinja"]
+default = ["inertia", "minijinja", "factories", "prompts"]
+## Interactive prompts and animated progress bars in the terminal, through cliclack. Without it, a prompt
+## answers with its default and progress writes plain start and finish lines, as without a terminal.
+prompts = ["laravel_console/prompts"]
 ## S3-compatible object storage, with the AWS default credential chain.
 s3 = ["dep:aws-sdk-s3", "dep:aws-smithy-http-client", "laravel_http/s3", "laravel_queue/s3", "laravel_notifications/s3"]
 ## First-party Inertia support: `laravel::inertia`.
@@ -90,7 +93,9 @@ inertia = ["dep:inertia-laravel-rust", "laravel_core/inertia", "laravel_database
 ## The built-in view engine: MiniJinja, for `.html` views in Jinja's syntax.
 minijinja = ["dep:minijinja", "laravel_http/minijinja", "laravel_feature/minijinja"]
 ## Named, lazy database connections: `laravel::db`. Enable it through a driver feature below.
-database = ["dep:fake", "dep:laravel-rust-model-macros", "laravel_core/database", "laravel_database/database", "laravel_cache/database", "laravel_http/database", "laravel_queue/database", "laravel_events/database", "laravel_notifications/database", "laravel_workflow/database", "laravel_schedule/database", "laravel_feature/database"]
+database = ["dep:laravel-rust-model-macros", "laravel_core/database", "laravel_database/database", "laravel_cache/database", "laravel_http/database", "laravel_queue/database", "laravel_events/database", "laravel_notifications/database", "laravel_workflow/database", "laravel_schedule/database", "laravel_feature/database"]
+## Model factories and the fake data of their definitions: `#[factory]` and `laravel::model::Faker`, with the `database` feature.
+factories = ["laravel_database/factories"]
 ## SQLite database connections.
 database-sqlite = ["database", "laravel_core/database-sqlite", "laravel_database/database-sqlite", "laravel_cache/database-sqlite", "laravel_http/database-sqlite", "laravel_queue/database-sqlite", "laravel_events/database-sqlite", "laravel_notifications/database-sqlite", "laravel_workflow/database-sqlite", "laravel_schedule/database-sqlite", "laravel_feature/database-sqlite", "laravel_search?/database-sqlite"]
 ## PostgreSQL database connections.
@@ -145,7 +150,6 @@ clap.workspace = true
 comfy-table.workspace = true
 console.workspace = true
 cookie.workspace = true
-fake = { workspace = true, optional = true }
 futures-util.workspace = true
 getrandom.workspace = true
 hex.workspace = true

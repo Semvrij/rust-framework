@@ -497,6 +497,8 @@ Because `--quiet` does not disable prompts on its own, pass both flags for fully
 laravel user:create --quiet --no-interaction
 ```
 
+Prompts and animated progress come from the `prompts` feature, which is on by default. A binary built without it, such as a server whose commands only run unattended, answers every prompt as `--no-interaction` does, and its progress writes plain start and finish lines. Scripted answers in tests work either way.
+
 <a name="showing-progress"></a>
 ## Showing progress
 

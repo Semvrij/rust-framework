@@ -1,8 +1,11 @@
 //! The console's palette. Messages, prompts, progress, help, listings, and request logs take their
 //! colors from these Tailwind shades.
 
-use std::fmt::{Display, Write};
+use std::fmt::Display;
+#[cfg(feature = "prompts")]
+use std::fmt::Write;
 
+#[cfg(feature = "prompts")]
 use cliclack::ThemeState;
 
 use super::color::{Code, Colors};
@@ -66,6 +69,7 @@ impl Tone {
 
     /// This tone as a `console` style, for prompts and progress. Without it, the `console` crate
     /// would decide from stdout whether to color text, but prompts and progress write to stderr.
+    #[cfg(feature = "prompts")]
     pub(crate) fn style(self, colors: Colors) -> console::Style {
         let style = console::Style::new().force_styling(colors != Colors::Plain);
         match self.code(colors) {
@@ -172,24 +176,29 @@ pub fn elapsed(duration: std::time::Duration) -> String {
 /// Questions start with `›`, which is sky while active, zinc once answered, amber while invalid,
 /// and rose when cancelled. Answers and choices are indented two spaces, without rails, so prompts line up
 /// with message continuations. Finished progress uses the message markers.
+#[cfg(feature = "prompts")]
 pub(crate) struct ConsoleTheme;
 
+#[cfg(feature = "prompts")]
 pub(crate) fn install() {
     static INSTALLED: std::sync::Once = std::sync::Once::new();
     INSTALLED.call_once(|| cliclack::set_theme(ConsoleTheme));
 }
 
+#[cfg(feature = "prompts")]
 fn style(tone: Tone) -> console::Style {
     tone.style(Colors::stderr())
 }
 
 /// Uncolored text that keeps attributes such as dim and reverse while stderr shows colors.
 /// `console::Style::new()` follows stdout instead, which loses them when only stdout is redirected.
+#[cfg(feature = "prompts")]
 pub(crate) fn plain() -> console::Style {
     console::Style::new().force_styling(Colors::stderr() != Colors::Plain)
 }
 
 /// An `indicatif` template style suffix, such as `.#7dd3fc`, or nothing for plain output.
+#[cfg(feature = "prompts")]
 fn template_style(tone: Tone) -> String {
     match Colors::stderr() {
         Colors::Plain => String::new(),
@@ -201,10 +210,12 @@ fn template_style(tone: Tone) -> String {
 }
 
 /// Escape braces so indicatif prints the text as written instead of reading template fields.
+#[cfg(feature = "prompts")]
 pub(super) fn template_literal(text: &str) -> String {
     text.replace('{', "{{").replace('}', "}}")
 }
 
+#[cfg(feature = "prompts")]
 fn indented(text: &str, style: &console::Style) -> String {
     let mut text = text.to_owned();
     if text.ends_with('\n') {
@@ -216,6 +227,7 @@ fn indented(text: &str, style: &console::Style) -> String {
     })
 }
 
+#[cfg(feature = "prompts")]
 impl ConsoleTheme {
     fn marker(tone: Tone, marker: &str) -> String {
         style(tone).apply_to(marker).to_string()
@@ -226,6 +238,7 @@ impl ConsoleTheme {
     }
 }
 
+#[cfg(feature = "prompts")]
 impl cliclack::Theme for ConsoleTheme {
     fn bar_color(&self, state: &ThemeState) -> console::Style {
         style(match state {
@@ -480,6 +493,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "prompts")]
     #[test]
     fn prompt_styles_follow_the_detected_colors_rather_than_stdout() {
         let accent = Tone::Accent.style(Colors::Rgb).apply_to("›").to_string();
@@ -489,6 +503,7 @@ mod tests {
         assert_eq!(plain, "›");
     }
 
+    #[cfg(feature = "prompts")]
     #[test]
     fn a_finished_group_child_keeps_the_braces_in_its_message() {
         use cliclack::{Theme, ThemeState};
@@ -500,6 +515,7 @@ mod tests {
         assert_eq!(closed, "  Saved {name}.");
     }
 
+    #[cfg(feature = "prompts")]
     #[test]
     fn a_finish_message_indents_its_later_lines_under_the_first() {
         use cliclack::{Theme, ThemeState};
