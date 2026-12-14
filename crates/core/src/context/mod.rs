@@ -221,15 +221,14 @@ struct ColdRequestState {
     locals: Locals,
 }
 
-type FormMap = Arc<serde_json::Map<String, serde_json::Value>>;
+type FormMap = serde_json::Map<String, serde_json::Value>;
 
 /// A request's form input, built only once something flashes it, alongside a lightweight lookup
 /// for the submitted `_form` name so error rendering doesn't convert the whole body just to read
 /// one field.
 struct FormInput {
     submitted_form: Box<dyn Fn() -> Option<String> + Send + Sync>,
-    make: Mutex<Option<Box<dyn FnOnce() -> FormMap + Send>>>,
-    made: OnceLock<FormMap>,
+    make: Box<dyn Fn() -> FormMap + Send + Sync>,
 }
 
 impl std::fmt::Debug for RequestState {
@@ -405,7 +404,7 @@ impl RequestState {
     }
 
     /// The input the request's form was validated from, which a failed validation flashes.
-    pub fn form_input(&self) -> Option<Arc<serde_json::Map<String, serde_json::Value>>> {
+    pub fn form_input(&self) -> Option<FormMap> {
         let input = self
             .cold
             .get()?
@@ -413,12 +412,7 @@ impl RequestState {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()?;
-        let made = input.made.get_or_init(|| {
-            let make = input.make.lock().unwrap_or_else(PoisonError::into_inner).take();
-            make.map_or_else(Default::default, |make| make())
-        });
-
-        Some(Arc::clone(made))
+        Some((input.make)())
     }
 
     /// The request's submitted `_form` field, read without converting the whole body to JSON.
@@ -437,19 +431,20 @@ impl RequestState {
     pub fn set_form_input(
         &self,
         submitted_form: impl Fn() -> Option<String> + Send + Sync + 'static,
-        input: impl FnOnce() -> Arc<serde_json::Map<String, serde_json::Value>> + Send + 'static,
+        input: impl Fn() -> FormMap + Send + Sync + 'static,
     ) {
         let input = FormInput {
             submitted_form: Box::new(submitted_form),
-            make: Mutex::new(Some(Box::new(input))),
-            made: OnceLock::new(),
+            make: Box::new(input),
         };
-        *self
+        let previous = self
             .cold
             .get_or_init(Box::default)
             .input
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(input));
+            .unwrap_or_else(PoisonError::into_inner)
+            .replace(Arc::new(input));
+        drop(previous);
     }
 
     /// The request's own `T`, created the first time it's asked for. The session keeps the

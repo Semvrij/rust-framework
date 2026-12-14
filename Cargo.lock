@@ -2570,6 +2570,7 @@ dependencies = [
  "indexmap",
  "inventory",
  "laravel-rust",
+ "laravel-rust-cache",
  "laravel-rust-core",
  "laravel-rust-macros",
  "log",

@@ -30,7 +30,7 @@ npm run build
 
 Cargo writes the binary to `target/release/`, named after your project, such as `target/release/example-app`. Release builds take longer than development builds, but they run much faster, so always deploy a release build.
 
-If you use Inertia [server-side rendering](https://inertiajs.com/docs/v3/advanced/server-side-rendering), build with `npm run build:ssr` instead, and set `INERTIA_SSR=true` in your production environment.
+If you use Inertia [server-side rendering](https://laravel.com/inertia/docs/server-side-rendering), build with `npm run build:ssr` instead, and set `INERTIA_SSR=true` in your production environment.
 
 <a name="what-goes-on-the-server"></a>
 ## What goes on the server

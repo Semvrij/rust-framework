@@ -1762,6 +1762,59 @@ mod tests {
         assert_eq!(ticked.0.load(Ordering::SeqCst), total, "ticks stop with the server");
     }
 
+    #[tokio::test]
+    async fn only_the_isolated_command_that_takes_the_lock_starts_ticks() {
+        #[derive(clap::Parser)]
+        #[command(name = "watch")]
+        struct Watch {
+            #[arg(long)]
+            probe: bool,
+        }
+
+        #[crate::console::command(isolated, isolated_exit_code = 8, with_ticks)]
+        impl Watch {
+            async fn handle(self, app: &Application) -> u8 {
+                if self.probe {
+                    return app
+                        .run_command(
+                            "app".into(),
+                            vec!["watch".into(), "-q".into()],
+                            &mut Console::terminal(),
+                        )
+                        .await;
+                }
+                0
+            }
+        }
+
+        let app = Application::configure()
+            .replace_env(crate::config::Env::default())
+            .with_commands(|commands, _| {
+                commands.add::<Watch>();
+            })
+            .create();
+        let code = app
+            .run_command(
+                "app".into(),
+                vec!["watch".into(), "--probe".into()],
+                &mut Console::captured(),
+            )
+            .await;
+        assert_eq!(code, 8);
+        assert!(app.host().is_none());
+
+        let code = app
+            .run_and_finish(
+                "app".into(),
+                vec!["watch".into()],
+                &mut Console::terminal(),
+                std::future::pending(),
+            )
+            .await;
+        assert_eq!(code, 0);
+        assert!(matches!(app.host(), Some(crate::foundation::Host::Command(name)) if name == "watch"));
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_worker_runs_the_ticks_its_host_allows_then_their_shutdown_ticks() {
         use crate::foundation::Host;

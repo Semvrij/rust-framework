@@ -11,12 +11,13 @@ use crate::str::Str;
 
 impl Request {
     /// Whether the client expects a JSON response. That's the case when the request is for a
-    /// route in the `api` group, when the client asked for JSON, or when it made an
+    /// route in the `api` group, during live validation, when the client asked for JSON, or when it made an
     /// `XMLHttpRequest` that prefers no type in particular, such as with `Accept: */*`.
     pub fn expects_json(&self) -> bool {
-        if self
-            .current_route()
-            .is_some_and(|route| route.group() == Some(Group::Api))
+        if self.is_precognitive()
+            || self
+                .current_route()
+                .is_some_and(|route| route.group() == Some(Group::Api))
         {
             return true;
         }

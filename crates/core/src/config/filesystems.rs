@@ -203,6 +203,8 @@ pub struct S3Disk {
     pub bucket: String,
     /// The region that requests are signed for, read from `AWS_DEFAULT_REGION`.
     pub region: String,
+    /// The path prefix within the bucket, read from `AWS_PREFIX`. Defaults to the bucket root.
+    pub prefix: String,
     /// The endpoint of an S3-compatible service other than AWS, read from `AWS_ENDPOINT`.
     pub endpoint: Option<String>,
     /// Whether URLs put the bucket in the path instead of the host, read from
@@ -218,7 +220,7 @@ impl S3Disk {
     /// Reads the disk from the environment. Unless both an access key ID and a secret access key
     /// are set, the disk uses the AWS SDK's default credential chain.
     ///
-    /// `from_env` reads `AWS_BUCKET`, `AWS_DEFAULT_REGION`, `AWS_ENDPOINT`, `AWS_URL`,
+    /// `from_env` reads `AWS_BUCKET`, `AWS_DEFAULT_REGION`, `AWS_PREFIX`, `AWS_ENDPOINT`, `AWS_URL`,
     /// `AWS_USE_PATH_STYLE_ENDPOINT`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and
     /// `AWS_SESSION_TOKEN`. The region defaults to `us-east-1`. Looking up the disk fails when the
     /// bucket name is empty.
@@ -228,6 +230,7 @@ impl S3Disk {
             env.get::<String>("AWS_DEFAULT_REGION")
                 .unwrap_or_else(|| "us-east-1".into()),
         );
+        disk.prefix = env.get("AWS_PREFIX").unwrap_or_default();
         disk.endpoint = env.get("AWS_ENDPOINT");
         disk.public_url = env.get("AWS_URL");
         disk.path_style = env.get("AWS_USE_PATH_STYLE_ENDPOINT").unwrap_or(false);
@@ -246,11 +249,18 @@ impl S3Disk {
         Self {
             bucket: bucket.into(),
             region: region.into(),
+            prefix: String::new(),
             endpoint: None,
             path_style: false,
             credentials: None,
             public_url: None,
         }
+    }
+
+    /// Stores files under this prefix. Paths and listings stay relative to the disk root.
+    pub fn prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.prefix = prefix.into();
+        self
     }
 
     /// Sends requests to another S3-compatible endpoint, such as Cloudflare R2 or MinIO.

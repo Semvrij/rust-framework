@@ -382,6 +382,18 @@ impl TestResponse {
         self
     }
 
+    /// Assert an empty `204` response with both Precognition success headers.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the assertion fails.
+    #[track_caller]
+    pub fn assert_successful_precognition(&self) -> &Self {
+        self.assert_no_content()
+            .assert_header("precognition", "true")
+            .assert_header("precognition-success", "true")
+    }
+
     /// Assert a successful status, which is any `2xx` status.
     ///
     /// # Panics

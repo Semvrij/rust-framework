@@ -739,13 +739,15 @@ fn compile_host<B: BoundaryLayer>(
 
 /// The middleware of the route's group, without the middleware the route opts out of.
 fn group_middleware(route: &Route, middleware: &MiddlewareConfig) -> MiddlewareGroup {
-    let group = match route.group {
-        Some(Group::Web) => &middleware.web,
-        Some(Group::Api) => &middleware.api,
-        None => return MiddlewareGroup::new(),
+    let mut group = match route.group {
+        Some(Group::Web) => middleware.web.without(&route.excluded),
+        Some(Group::Api) => middleware.api.without(&route.excluded),
+        None => MiddlewareGroup::new(),
     };
-
-    group.without(&route.excluded)
+    if route.precognitive {
+        group.prepend(super::precognition::HandlePrecognitiveRequests);
+    }
+    group
 }
 
 fn compile_fallback<B: BoundaryLayer>(

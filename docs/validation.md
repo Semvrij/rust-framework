@@ -15,6 +15,7 @@
 - [Authorization and rules from the request](#request-hooks)
     - [Authorizing the request](#authorizing-the-request)
     - [Adding rules from the request](#adding-rules-from-the-request)
+- [Live validation with Precognition](#precognition)
 - [Validating in a handler](#validating-in-a-handler)
     - [Adding errors after validation](#adding-errors-after-validation)
 - [Validating outside a request](#validating-outside-a-request)
@@ -630,6 +631,154 @@ impl StoreWebhook {
         }
     }
 }
+```
+
+<a name="precognition"></a>
+## Live validation with Precognition
+
+If your application uses [Inertia](inertia.md), Laravel Precognition lets you validate fields on the fly as a user fills out a form. For example, when someone writes a post, you can let them know the title is already taken before they finish writing the body, checking it against the rules on `StorePost` without saving the post.
+
+<a name="enabling-precognition-on-a-route"></a>
+#### Enabling Precognition on a route
+
+In `src/routes/web.rs`, call `precognitive` on the route that handles the form:
+
+```rust
+route.post("/posts", posts::store).precognitive();
+```
+
+You may also call `precognitive` on a [route group](routing.md#route-groups) to enable live validation for every route in the group:
+
+```rust
+route.precognitive().group(|route| {
+    route.post("/posts", posts::store);
+    route.patch("/posts/{post}", posts::update);
+});
+```
+
+When your frontend sends a live validation request (identified by the `Precognition: true` header), Laravel matches the route and runs all of its middleware just like a normal submission. It then resolves your handler's `Valid<T>` input, runs any authorization checks, and evaluates the validation rules for the fields being checked.
+
+Once validation finishes, Laravel stops before calling your route handler. If the fields pass, Laravel responds with an empty `204 No Content` response; if they fail, it returns a `422` JSON response containing the error messages so Inertia can display them next to the form inputs. Because the handler itself never executes, your database writes and other side effects stay untouched, and any manual `request.validate()` calls inside the handler won't run during live validation.
+
+<a name="validating-form-fields"></a>
+#### Validating form fields
+
+Inertia's [`useForm`](https://laravel.com/inertia/docs/forms) helper has built-in support for Precognition, so you don't need an extra JavaScript package to validate fields live. Pass the HTTP method and endpoint URL to `useForm`, then call `form.validate` with a field name whenever you want to check that field against your backend rules. For example, you can validate a post's title as soon as the user tabs out of the input:
+
+```tsx
+import { useForm } from "@inertiajs/react";
+
+export default function PostTitle() {
+    const form = useForm("post", "/posts", { title: "", body: "" });
+
+    return (
+        <label>
+            Title
+            <input
+                value={form.data.title}
+                onChange={event => form.setData("title", event.target.value)}
+                onBlur={() => form.validate("title")}
+            />
+            {form.errors.title && <span>{form.errors.title}</span>}
+        </label>
+    );
+}
+```
+
+When `form.validate("title")` runs, Inertia sends the form's current values to `/posts` along with a `Precognition-Validate-Only: title` header. Sending the rest of the form data means rules that depend on other fields (like password confirmation or conditional rules) still work, while the header tells Laravel to only report errors for the field you asked about.
+
+When the user eventually submits the form, Laravel validates every field as usual. Make sure the route uses `POST`, `PUT`, or `PATCH`, since `GET` and `DELETE` requests put their data in the query string rather than the request body.
+
+Keep in mind that Laravel still runs your [`rules` function](#adding-rules-from-the-request) during a live check, even when the user has only filled in one field so far. If another field in your input struct is still blank or hasn't finished being typed, `self` may hold a default value for it while your `rules` method runs, such as `0` for an empty integer input.
+
+<a name="handling-file-uploads"></a>
+#### Handling file uploads
+
+Inertia omits file inputs from live validation requests by default so large uploads aren't sent every time a user tabs between fields. If your form requires an uploaded file (like a post's cover image), declare the field as `Option<UploadedFile>` and only require it when the form is actually submitted by checking `request.is_precognitive()` in your [`rules` function](#adding-rules-from-the-request):
+
+```rust
+use laravel::http::UploadedFile;
+use laravel::prelude::*;
+use laravel::validation::{Rule, Rules};
+
+#[laravel::input]
+#[validate(authenticated, rules = Self::rules)]
+pub struct StorePost {
+    #[validate(required, max_length(255))]
+    pub title: String,
+    #[validate(image, max_kilobytes(2048))]
+    pub cover: Option<UploadedFile>,
+}
+
+impl StorePost {
+    async fn rules(&self, request: &Request, rules: Rules) -> laravel::Result<Rules> {
+        if request.is_precognitive() {
+            return Ok(rules);
+        }
+
+        Ok(rules.field("cover", [Rule::required()]))
+    }
+}
+```
+
+If you do want to validate uploaded files live (for example, to check an image's file type or size before the user submits the form), call `validateFiles` on your Inertia form:
+
+```tsx
+const form = useForm("post", "/posts", {
+    title: "",
+    cover: null as File | null,
+});
+
+form.validateFiles();
+```
+
+<a name="managing-middleware-side-effects"></a>
+#### Managing middleware side effects
+
+Because Precognition runs your route's middleware before stopping, you should check whether any middleware performs side effects that shouldn't happen during live validation, such as recording user activity or incrementing an analytics counter. In route middleware, call `request.is_precognitive()` to skip that work:
+
+```rust
+use laravel::http::{Next, Request, Response, middleware};
+
+#[middleware]
+pub async fn record_activity(request: Request, next: Next) -> Response {
+    if !request.is_precognitive() {
+        // Record the user's activity...
+    }
+
+    next.run(request).await
+}
+```
+
+Global middleware runs before Laravel matches a route, so `request.is_precognitive()` isn't known yet. In global middleware, call `request.is_attempting_precognition()` instead to check whether the client sent the `Precognition: true` header (though the header alone doesn't guarantee the matched route enables Precognition).
+
+<a name="testing-precognition"></a>
+#### Testing Precognition
+
+You can test live validation in your [HTTP tests](testing.md) by chaining `.precognitive()` onto a test request. Calling `.precognitive()` attaches the `Precognition: true` and `Accept: application/json` headers, matching what Inertia sends from the browser.
+
+To verify that a single field passes validation while the rest of the form is still empty, include the `Precognition-Validate-Only` header and call `assert_successful_precognition()`. That assertion confirms Laravel responded with `204 No Content` and the `Precognition: true` and `Precognition-Success: true` headers, meaning the field passed validation and the route handler didn't run:
+
+```rust
+app.post("/posts")
+    .precognitive()
+    .header("Precognition-Validate-Only", "title")
+    .json(json!({ "title": "A day in Kyoto", "body": "" }))
+    .await
+    .assert_successful_precognition();
+```
+
+When a checked field fails validation, Laravel returns a `422` response containing only the errors for the requested fields, leaving errors on untouched fields out of the response:
+
+```rust
+app.post("/posts")
+    .precognitive()
+    .header("Precognition-Validate-Only", "title")
+    .json(json!({ "title": "", "body": "" }))
+    .await
+    .assert_status(422)
+    .assert_invalid(&["title"])
+    .assert_valid(&["body"]);
 ```
 
 <a name="validating-in-a-handler"></a>

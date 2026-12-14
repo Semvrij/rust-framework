@@ -1438,6 +1438,13 @@ impl Rule {
         matches!(self.kind, Kind::Database(_))
     }
 
+    pub(super) const fn item_limit(&self) -> Option<usize> {
+        match self.kind {
+            Kind::MaxItems(max) => Some(max),
+            _ => None,
+        }
+    }
+
     pub(super) fn stops_on_failure(&self) -> bool {
         !matches!(self.kind, Kind::Custom(_)) && self.kind.implicit()
     }

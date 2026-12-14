@@ -52,7 +52,7 @@ async fn s3_and_laravel_cloud_buckets_stream_transfer_paginate_and_sign_without_
                 disk.region = "us-east-1".into();
                 config.add_disk(name, disk);
             } else {
-                let mut disk = S3Disk::new(bucket, "us-east-1");
+                let mut disk = S3Disk::new(bucket, "us-east-1").prefix(format!("/team one/{name}/"));
                 disk.endpoint = Some(endpoint.clone());
                 disk.path_style = true;
                 disk.credentials = Some(S3Credentials {
@@ -76,6 +76,42 @@ async fn s3_and_laravel_cloud_buckets_stream_transfer_paginate_and_sign_without_
                 .is::<laravel::storage::NotFound>()
         );
         source.put("hello.txt", "hello").await.unwrap();
+        if !laravel_cloud {
+            let config = S3Disk::new(&buckets[0], "us-east-1")
+                .endpoint(&endpoint)
+                .path_style()
+                .credentials("storage-test", "storage-test-secret");
+            let bucket = manager.build(config.clone()).unwrap();
+            let sibling = manager.build(config.prefix("team one/ab")).unwrap();
+            assert_eq!(bucket.get("team one/a/hello.txt").await.unwrap(), "hello");
+            assert!(
+                source
+                    .move_to_disk_as(&bucket, "hello.txt", "team one/a/hello.txt")
+                    .await
+                    .unwrap_err()
+                    .is::<laravel::storage::InvalidPath>()
+            );
+            source.move_to_disk(&sibling, "hello.txt").await.unwrap();
+            assert!(!source.exists("hello.txt").await.unwrap());
+            assert_eq!(bucket.get("team one/ab/hello.txt").await.unwrap(), "hello");
+            sibling.move_to_disk(&source, "hello.txt").await.unwrap();
+
+            bucket.put("team one/ab/other", "outside").await.unwrap();
+            source.make_directory("docs").await.unwrap();
+            source.put("docs/report.txt", "report").await.unwrap();
+            assert_eq!(source.directories("").try_collect::<Vec<_>>().await.unwrap(), ["docs"]);
+            assert_eq!(
+                source.files("docs").try_collect::<Vec<_>>().await.unwrap(),
+                ["docs/report.txt"]
+            );
+            source.delete_directory("docs").await.unwrap();
+            assert!(!source.directory_exists("docs").await.unwrap());
+            assert_eq!(
+                source.all_files("").try_collect::<Vec<_>>().await.unwrap(),
+                ["hello.txt"]
+            );
+            bucket.delete("team one/ab/other").await.unwrap();
+        }
         assert_eq!(
             source.mime_type("hello.txt").await.unwrap().as_deref(),
             Some("text/plain")
@@ -161,6 +197,7 @@ async fn s3_and_laravel_cloud_buckets_stream_transfer_paginate_and_sign_without_
             .temporary_url(Duration::from_secs(60))
             .await
             .unwrap();
+        assert_eq!(source.get("direct.txt").await.unwrap(), "direct upload");
         let response = reqwest::get(download).await.unwrap().error_for_status().unwrap();
         assert_eq!(response.headers()["content-type"], "text/csv");
         assert_eq!(
@@ -240,6 +277,35 @@ async fn aws_urls_follow_the_bucket_addressing_style() {
         manager.disk("path").unwrap().url("a b.pdf").await.unwrap(),
         "https://s3.eu-west-1.amazonaws.com/my.reports/a%20b.pdf"
     );
+}
+
+#[tokio::test]
+async fn aws_prefix_applies_to_public_and_signed_urls() {
+    use laravel::config::Env;
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let env = Env::from_iter([("AWS_BUCKET", "reports"), ("AWS_PREFIX", "/team one//./2026/")]);
+    let config = S3Disk::from_env(&env).credentials("test", "test-secret").path_style();
+    let root = tempfile::tempdir().unwrap();
+    let manager = StorageManager::new(&Filesystems::default(), root.path());
+    assert!(manager.build(config.clone().prefix("a/../b")).is_err());
+    let disk = manager.build(config.clone()).unwrap();
+    assert_eq!(
+        disk.url("a b.pdf").await.unwrap(),
+        "https://s3.us-east-1.amazonaws.com/reports/team%20one/2026/a%20b.pdf"
+    );
+    let cdn = manager
+        .build(config.public_url("https://cdn.example.com/docs/"))
+        .unwrap();
+    assert_eq!(
+        cdn.url("a b.pdf").await.unwrap(),
+        "https://cdn.example.com/docs/team%20one/2026/a%20b.pdf"
+    );
+    let expires = Duration::from_secs(60);
+    let upload = cdn.temporary_upload_url("a b.pdf", expires).await.unwrap();
+    assert!(!upload.headers.contains_key("x-amz-acl"));
+    for url in [upload.url, cdn.temporary_url("a b.pdf", expires).await.unwrap()] {
+        assert!(url.contains("/reports/team%20one/2026/a%20b.pdf?"), "{url}");
+    }
 }
 
 #[tokio::test]

@@ -654,6 +654,46 @@ async fn unknown_login(Valid(_): Valid<Login>) -> laravel::Result<Redirect> {
     invalid!(email => "These credentials do not match our records.");
 }
 
+#[tokio::test]
+async fn validation_redirect_uses_one_transformed_body_for_errors_and_old_input() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let app = Application::configure()
+        .replace_env(Env::default())
+        .with_config(|config, _| {
+            config.app.key = Some(Encrypter::generate_key(Cipher::Aes256Cbc));
+            config.session.driver = Driver::Memory;
+        })
+        .with_routing(|routing, _| {
+            routing.web(|route: &mut Router| {
+                route.post("/submit", |mut request: Request| async move {
+                    let calls = AtomicUsize::new(0);
+                    request.transform_input(move |input| {
+                        let n = calls.fetch_add(1, Ordering::Relaxed);
+                        input.insert("_form".into(), json!(format!("reply-{n}")));
+                    });
+                    Err::<(), laravel::Error>(laravel::validation::InvalidInput::new().with("email", "Taken.").into())
+                });
+            });
+        })
+        .create();
+
+    for (content_type, body) in [
+        ("application/x-www-form-urlencoded", "name=Taylor"),
+        ("application/json", r#"{"name":"Taylor"}"#),
+    ] {
+        app.post("/submit")
+            .header("referer", "/account")
+            .header("content-type", content_type)
+            .body(body)
+            .await
+            .assert_redirect_to("/account")
+            .assert_session_has("_old_input.name", "Taylor")
+            .assert_session_has("_old_input._form", "reply-0")
+            .assert_invalid_in("reply-0", &["email"]);
+    }
+}
+
 #[cfg(feature = "minijinja")]
 #[tokio::test]
 async fn named_forms_keep_each_form_on_a_page_to_its_own_errors() {

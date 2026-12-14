@@ -91,66 +91,104 @@ impl Request {
     ) -> impl std::future::Future<Output = Result<T, ValidationError>> + Send + '_ {
         let input = self.input_tree();
         async move {
-            let declared = T::declared_rules();
-            self.hide_passwords(declared.password_paths(input));
-            if !T::authorize(self).await.map_err(ValidationError::Failed)? {
-                return Err(ValidationError::Failed(crate::abort_with(
-                    403,
-                    "This action is unauthorized.",
-                )));
-            }
-
-            let mut outcome = typed::decode_for_validation::<T>(input);
-            self.hide_passwords(expand_password_confirmations(input, outcome.passwords));
-            let validation = match &mut outcome.value {
-                Some(decoded) => {
-                    decoded.transform();
-                    // A field that failed to decode holds a placeholder, so the rules `rules` builds from...
-                    // it only name passwords to hide, and the declared rules validate the input...
-                    let rules = if outcome.errors.is_empty() {
-                        decoded.rules(self, declared).await.map_err(ValidationError::Failed)?
-                    } else {
-                        if let Ok(rules) = decoded.rules(self, T::declared_rules()).await {
-                            self.hide_passwords(rules.password_paths(input));
-                        }
-                        declared
-                    };
-                    self.hide_passwords(rules.password_paths(input));
-                    let tree = decoded.__project_root(input, &ProjectContext::new(rules.has_confirmed()));
-                    rules
-                        .validate_decoded(&tree, input, &outcome.failed_paths, Some(self), ValidationMode::Request)
-                        .await
-                }
-                None => {
-                    declared
-                        .validate_decoded(
-                            &Decoded::Missing,
-                            input,
-                            &outcome.failed_paths,
-                            Some(self),
-                            ValidationMode::Request,
-                        )
-                        .await
-                }
-            };
-            let mut validation = validation.map_err(ValidationError::Failed)?;
-
-            let decode_failed = !outcome.errors.is_empty();
-            validation.merge_decode_errors(outcome.errors);
-            for conflict in self.conflicts() {
-                validation.reject(conflict);
-            }
-
-            match outcome.value {
-                Some(value) if !decode_failed && validation.errors.is_empty() => {
+            let (value, errors) = self.check_input::<T>(input, None).await?;
+            match value {
+                Some(value) if errors.is_empty() => {
                     super::invalid_input::ValidatedForm::set(T::form());
                     Ok(value)
                 }
                 _ => Err(ValidationError::Invalid(
-                    validation.errors.for_form(submitted_form(input).unwrap_or(T::form())),
+                    errors.for_form(submitted_form(input).unwrap_or(T::form())),
                 )),
             }
         }
+    }
+
+    pub(super) async fn validate_precognition<T: DeserializeOwned + ValidatesRequest + Send>(&self) -> Result<()> {
+        let only = self
+            .headers()
+            .get("precognition-validate-only")
+            .map(|header| {
+                header
+                    .to_str()
+                    .map(super::ValidateOnly::new)
+                    .map_err(|_| crate::abort_with(400, "Invalid Precognition-Validate-Only header."))
+            })
+            .transpose()?;
+        let input = self.input_tree();
+        let (_, errors) = self.check_input::<T>(input, only).await?;
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.for_form(submitted_form(input).unwrap_or(T::form())).into())
+        }
+    }
+
+    async fn check_input<T: DeserializeOwned + ValidatesRequest + Send>(
+        &self,
+        input: &InputObject,
+        only: Option<super::ValidateOnly>,
+    ) -> Result<(Option<T>, super::InvalidInput), ValidationError> {
+        let declared = T::declared_rules();
+        self.hide_passwords(declared.password_paths(input));
+        if !T::authorize(self).await.map_err(ValidationError::Failed)? {
+            return Err(ValidationError::Failed(crate::abort_with(
+                403,
+                "This action is unauthorized.",
+            )));
+        }
+
+        let mut outcome = typed::decode_for_validation::<T>(input);
+        self.hide_passwords(expand_password_confirmations(input, outcome.passwords));
+        let validation = match &mut outcome.value {
+            Some(decoded) => {
+                decoded.transform();
+                // A partial check still needs the selected fields' rules while the user is...
+                // filling in other fields. A full submission already fails on any decode error...
+                let rules = if outcome.errors.is_empty() || only.is_some() {
+                    decoded.rules(self, declared).await.map_err(ValidationError::Failed)?
+                } else {
+                    if let Ok(rules) = decoded.rules(self, T::declared_rules()).await {
+                        self.hide_passwords(rules.password_paths(input));
+                    }
+                    declared
+                };
+                self.hide_passwords(rules.password_paths(input));
+                let tree = decoded.__project_root(input, &ProjectContext::new(rules.has_confirmed()));
+                rules
+                    .validate_decoded(
+                        &tree,
+                        input,
+                        &outcome.failed_paths,
+                        Some(self),
+                        ValidationMode::Request,
+                        only,
+                    )
+                    .await
+            }
+            None => {
+                declared
+                    .validate_decoded(
+                        &Decoded::Missing,
+                        input,
+                        &outcome.failed_paths,
+                        Some(self),
+                        ValidationMode::Request,
+                        only,
+                    )
+                    .await
+            }
+        };
+        let mut validation = validation.map_err(ValidationError::Failed)?;
+
+        let decode_failed = !outcome.errors.is_empty();
+        validation.merge_decode_errors(outcome.errors);
+        for conflict in self.conflicts() {
+            validation.reject(conflict);
+        }
+
+        let value = outcome.value.filter(|_| !decode_failed && validation.only.is_none());
+        Ok((value, validation.errors))
     }
 
     /// Deserializes all of the request's non-file input into a type that implements [`FromInput`],
@@ -256,6 +294,7 @@ impl Request {
                         &outcome.failed_paths,
                         Some(self),
                         ValidationMode::Query,
+                        None,
                     )
                     .await?
             };

@@ -5,6 +5,7 @@
     - [Arguments and options](#arguments-and-options)
     - [Exit status](#exit-status)
     - [Command structs](#command-structs)
+    - [Isolatable commands](#isolatable-commands)
 - [Registering commands](#registering-commands)
 - [Writing output](#writing-output)
     - [Styled text](#styled-text)
@@ -203,6 +204,101 @@ impl PublishPost {
 ```
 
 Unlike command functions, command structs must be [registered explicitly](#registering-commands).
+
+<a name="isolatable-commands"></a>
+### Isolatable commands
+
+Sometimes you may want to ensure that only one instance of a command can run at a time. To opt a command into isolation, add `isolatable` to the `#[command]` attribute on a command function or a command struct's `impl` block:
+
+```rust
+use laravel::console::command;
+
+#[command("posts:publish", isolatable)]
+async fn publish_posts() {
+    // ...
+}
+```
+
+> [!WARNING]
+> To coordinate locks across separate processes or servers, configure a shared cache store like `database` or `redis` as your application's default cache driver. The default `memory` store only coordinates runs within a single process.
+
+Marking a command as `isolatable` automatically adds an `--isolated` option to the command without you having to declare it yourself. When you run the command with `--isolated`, Laravel tries to acquire an [atomic lock](cache.md#atomic-locks) using your application's default cache store:
+
+```shell
+laravel posts:publish --isolated
+```
+
+If another instance of the command is already running, Laravel prints `The [posts:publish] command is already running.` and skips executing the handler. Without the `--isolated` flag, the command runs normally without checking or acquiring the lock.
+
+If you want a command to always acquire the lock on every run without callers needing to pass `--isolated`, use `isolated` instead of `isolatable`:
+
+```rust
+use laravel::console::command;
+
+#[command("posts:publish", isolated)]
+async fn publish_posts() {
+    // ...
+}
+```
+
+<a name="customizing-the-exit-code"></a>
+#### Customizing the exit code
+
+By default, when an isolated command is skipped because another instance is already running, it still exits with status code `0` (success). If a script or monitoring job needs to know that the command was skipped, you can pass a custom exit code (between `0` and `255`) to the `--isolated` option:
+
+```shell
+laravel posts:publish --isolated=12
+```
+
+<a name="lock-id"></a>
+#### Lock ID
+
+By default, Laravel keys the lock on the command's name, so only one instance of the command can run at a time regardless of its arguments. Sometimes you may want to allow concurrent runs for different inputs, such as letting two different teams run `users:import` at the same time while still preventing duplicate imports for the same team.
+
+On a command struct, define an `isolatable_id` method returning a value that scopes the lock (any type implementing `Display`):
+
+```rust
+use laravel::console::clap;
+
+#[derive(clap::Parser)]
+#[command(name = "users:import")]
+struct ImportUsers {
+    team: u64,
+}
+
+#[laravel::console::command(isolated)]
+impl ImportUsers {
+    fn isolatable_id(&self) -> u64 {
+        self.team
+    }
+
+    async fn handle(self) {
+        // ...
+    }
+}
+```
+
+<a name="lock-expiration"></a>
+#### Lock expiration
+
+Laravel automatically releases the lock as soon as your command finishes, even if it returns an error. If the process is killed or interrupted before it can release the lock, the lock expires automatically after one hour.
+
+To change that fallback expiration, define an `isolation_lock_expires_at` method on your command struct. Choose a duration longer than the command's expected runtime, since another instance can start once the lock expires:
+
+```rust
+use laravel::time::{Span, ToSpan};
+
+#[laravel::console::command(isolated)]
+impl ImportUsers {
+    fn isolation_lock_expires_at(&self) -> Span {
+        15.minutes()
+    }
+
+    async fn handle(self) {
+        // ...
+    }
+}
+```
 
 <a name="registering-commands"></a>
 ## Registering commands

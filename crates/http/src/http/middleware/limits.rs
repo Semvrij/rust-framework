@@ -191,9 +191,11 @@ pub(crate) fn max_upload(extensions: &http::Extensions) -> Option<usize> {
         .0
 }
 
-/// The multiplier from a route's [`LimitBody`] to the cumulative key bytes a JSON body may
-/// contain, each key counted with its parent prefix (20 MB at the default 2 MB body limit).
+/// The multiplier from a route's [`LimitBody`] to the cumulative key-byte and container-overhead
+/// budget a JSON body may use (20 MB at the default 2 MB body limit), with a 4 KB floor so tiny
+/// byte limits still accept small non-empty JSON objects.
 const JSON_KEY_BYTES_MULTIPLIER: usize = 10;
+const MIN_JSON_KEY_BUDGET: usize = 4 * 1024;
 
 pub(crate) fn max_in_memory(extensions: &http::Extensions) -> Option<usize> {
     closest(extensions, |limits| limits.body)
@@ -202,7 +204,7 @@ pub(crate) fn max_in_memory(extensions: &http::Extensions) -> Option<usize> {
 }
 
 pub(crate) fn max_json_key_bytes(extensions: &http::Extensions) -> Option<usize> {
-    max_in_memory(extensions).map(|limit| limit.saturating_mul(JSON_KEY_BYTES_MULTIPLIER))
+    max_in_memory(extensions).map(|limit| limit.saturating_mul(JSON_KEY_BYTES_MULTIPLIER).max(MIN_JSON_KEY_BUDGET))
 }
 
 /// The `413` for a body whose `Content-Length` is over its limit, checked once the request is

@@ -1223,6 +1223,9 @@ impl Compiler<'_> {
                         (_, ExprKind::Value(Value::Boolean(Some(value)))) => {
                             self.sql.push_str(if *value { "true" } else { "false" });
                         }
+                        (_, ExprKind::Value(Value::Decimal(Some(value)))) => {
+                            let _ = write!(self.sql, "{value}");
+                        }
                         (_, ExprKind::Value(json @ Value::Json(Some(_)))) => {
                             self.sql.push_str("json_extract(");
                             self.bind(Value::Text(Some(json.to_json_string()?.into())));
