@@ -68,6 +68,74 @@ impl Listener for LimitedListener {
     }
 }
 
+/// The descriptor of the first socket a supervisor hands over, by systemd's convention.
+#[cfg(unix)]
+const LISTEN_FDS_START: std::os::fd::RawFd = 3;
+
+/// The listening socket a supervisor handed to this process, by the convention of systemd's socket
+/// activation: `LISTEN_FDS` is `1`, `LISTEN_PID` is this process's id, and the socket is file
+/// descriptor `3`. A supervisor that keeps the socket open can start a new server beside the old
+/// one, and stop the old one once the new one accepts, so no connection is refused in between.
+/// `None` when nothing was handed over, or when the variables name another process, such as the
+/// one that started this process.
+#[cfg_attr(not(unix), allow(clippy::unnecessary_wraps))]
+pub(super) fn inherited_listener() -> io::Result<Option<TcpListener>> {
+    #[cfg(unix)]
+    {
+        let count = std::env::var("LISTEN_FDS").ok();
+        let pid = std::env::var("LISTEN_PID").ok();
+        if handed_over(count.as_deref(), pid.as_deref(), std::process::id())? {
+            // SAFETY: the supervisor opened descriptor 3 for this process, and nothing else here owns it...
+            return unsafe { take(LISTEN_FDS_START) }.map(Some);
+        }
+    }
+
+    Ok(None)
+}
+
+/// Whether `LISTEN_FDS` and `LISTEN_PID` hand one socket to the process `own`. More than one is an
+/// error, since the server listens on one address.
+#[cfg(unix)]
+fn handed_over(count: Option<&str>, pid: Option<&str>, own: u32) -> io::Result<bool> {
+    if pid.and_then(|pid| pid.trim().parse::<u32>().ok()) != Some(own) {
+        return Ok(false);
+    }
+
+    match count.map(str::trim) {
+        None | Some("0") => Ok(false),
+        Some("1") => Ok(true),
+        Some(count) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("`LISTEN_FDS` is `{count}`, but the server can take over exactly one socket"),
+        )),
+    }
+}
+
+/// The listening socket at `fd`, ready for Tokio, as a copy that closes on exec: the commands the
+/// application starts don't keep the port open.
+///
+/// # Safety
+///
+/// `fd` must be an open descriptor that nothing else in this process owns.
+#[cfg(unix)]
+unsafe fn take(fd: std::os::fd::RawFd) -> io::Result<TcpListener> {
+    use std::os::fd::{FromRawFd as _, OwnedFd};
+
+    // SAFETY: the caller hands over an open descriptor that nothing else owns...
+    let handed = unsafe { OwnedFd::from_raw_fd(fd) };
+    let listener = std::net::TcpListener::from(handed.try_clone()?);
+    drop(handed);
+    listener.local_addr().map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("file descriptor {fd} from `LISTEN_FDS` isn't a listening TCP socket: {error}"),
+        )
+    })?;
+    listener.set_nonblocking(true)?;
+
+    TcpListener::from_std(listener)
+}
+
 pub(super) async fn serve(
     mut listener: LimitedListener,
     router: axum::Router,
@@ -272,5 +340,59 @@ mod tests {
         let (connection, _) = Listener::accept(&mut listener).await;
 
         assert!(connection.stream.nodelay().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_one_socket_handed_to_this_process_is_taken_over() {
+        assert!(!handed_over(None, None, 7).unwrap());
+        assert!(!handed_over(Some("1"), None, 7).unwrap(), "without LISTEN_PID");
+        assert!(
+            !handed_over(Some("1"), Some("8"), 7).unwrap(),
+            "for the process that started this one"
+        );
+        assert!(!handed_over(None, Some("7"), 7).unwrap());
+        assert!(!handed_over(Some("0"), Some("7"), 7).unwrap());
+        assert!(handed_over(Some("1"), Some("7"), 7).unwrap());
+        assert!(handed_over(Some("2"), Some("7"), 7).is_err());
+        assert!(handed_over(Some("one"), Some("7"), 7).is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_handed_over_socket_accepts_on_its_address_and_closes_on_exec() {
+        use std::os::fd::{AsRawFd as _, IntoRawFd as _, OwnedFd};
+
+        let original = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = original.local_addr().unwrap();
+        let fd = OwnedFd::from(original).into_raw_fd();
+
+        // SAFETY: the descriptor was just released by its only owner...
+        let listener = unsafe { take(fd) }.unwrap();
+
+        assert_eq!(listener.local_addr().unwrap(), address);
+        // SAFETY: F_GETFD only reads the flags of a descriptor this test owns...
+        let flags = unsafe { libc::fcntl(listener.as_raw_fd(), libc::F_GETFD) };
+        assert_eq!(flags & libc::FD_CLOEXEC, libc::FD_CLOEXEC);
+        let _client = TcpStream::connect(address).await.unwrap();
+        let (_stream, _) = listener.accept().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_handed_over_descriptor_that_isnt_a_socket_is_refused() {
+        use std::os::fd::IntoRawFd as _;
+
+        let file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
+
+        // SAFETY: the descriptor was just released by its only owner...
+        let refused = unsafe { take(file.into_raw_fd()) };
+
+        assert!(
+            refused
+                .unwrap_err()
+                .to_string()
+                .contains("isn't a listening TCP socket")
+        );
     }
 }

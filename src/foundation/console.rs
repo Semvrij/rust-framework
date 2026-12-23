@@ -186,9 +186,14 @@ impl Application {
     /// server answers requests that are still running with a `503`, even if the runtime keeps
     /// running other work.
     ///
+    /// A supervisor can keep the listening socket open across restarts and hand it to the server,
+    /// as systemd's socket activation does: with `LISTEN_FDS=1` and `LISTEN_PID` set to this
+    /// process's id, the server accepts on file descriptor `3` instead of binding `address`.
+    ///
     /// # Errors
     ///
-    /// Returns an error when the application fails to boot, or when the server can't bind its address.
+    /// Returns an error when the application fails to boot, when the server can't bind its address,
+    /// or when the socket handed to it isn't one listening TCP socket.
     pub async fn serve(self, address: impl tokio::net::ToSocketAddrs) -> std::io::Result<()> {
         self.serve_with_output(address, &mut Console::terminal()).await
     }
@@ -203,7 +208,10 @@ impl Application {
             self.check_auth_pages().map_err(std::io::Error::other)?;
             self.boot().await.map_err(std::io::Error::other)?;
 
-            let listener = tokio::net::TcpListener::bind(address).await?;
+            let listener = match connections::inherited_listener()? {
+                Some(listener) => listener,
+                None => tokio::net::TcpListener::bind(address).await?,
+            };
             self.serve_on(listener, console, shutdown_signal()).await
         }
         .await;
