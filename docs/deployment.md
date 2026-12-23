@@ -6,6 +6,7 @@
 - [Environment configuration](#environment-configuration)
 - [Running the server](#running-the-server)
     - [Stopping gracefully](#stopping-gracefully)
+    - [Handing over the socket](#handing-over-the-socket)
     - [Behind a load balancer](#behind-a-load-balancer)
     - [Health checks](#health-checks)
     - [Limiting connections](#limiting-connections)
@@ -90,6 +91,13 @@ Run the server under a process manager, such as systemd or your container platfo
 When your process manager stops the previous server with `SIGTERM` (or when you press Ctrl+C), Laravel stops accepting new connections and gives in-flight requests time to finish. `SERVER_SHUTDOWN_TIMEOUT` controls how long the server waits, defaulting to 20 seconds. Any request still running when the timeout expires receives a `503` response. Keep this value shorter than your process manager's kill grace period so the server exits cleanly before being terminated.
 
 During shutdown, [event streams](responses.md#event-streams) close immediately so browsers reconnect to the new instance. [Ticks](tasks.md#ticks) stop scheduling new runs, and any tick marked `run_on_shutdown` executes one final time after active requests and [background work](tasks.md#managed-background-work) finish.
+
+<a name="handing-over-the-socket"></a>
+### Handing over the socket
+
+A server that binds its own address can't overlap with the next one: the old server closes its socket when it stops, so connections are refused until the new server has booted and bound the address again. A supervisor can close that gap by keeping the listening socket open itself and handing it to each server it starts, following the convention of systemd's socket activation: the socket is file descriptor `3`, `LISTEN_FDS` is `1`, and `LISTEN_PID` is the id of the server's process. The server then accepts on that socket instead of binding `SERVER_HOST` and `SERVER_PORT`. While the supervisor starts a new server beside the old one, both accept from the same queue, and once the new server accepts, a `SIGTERM` stops the old one [gracefully](#stopping-gracefully) without refusing a connection.
+
+The server ignores the variables when `LISTEN_PID` names another process, so they don't carry over to the commands it starts, and the socket it takes over closes when it runs another program. A systemd socket unit with `Accept=no` hands the socket over the same way.
 
 <a name="behind-a-load-balancer"></a>
 ### Behind a load balancer
