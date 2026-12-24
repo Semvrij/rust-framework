@@ -11,7 +11,10 @@ use crate::str::Str;
 
 /// Trims leading and trailing whitespace and NUL bytes from string input, except passwords and the
 /// fields you name. Validation skips most rules on a string of only those characters, as Laravel
-/// does, so trimming them keeps such a string from reaching a handler unchecked.
+/// does, so trimming them keeps such a string from reaching a handler unchecked. [`trimming`]
+/// trims another set of characters instead.
+///
+/// [`trimming`]: TrimStrings::trimming
 ///
 /// `TrimStrings` is in the default global middleware. It trims the input when the handler reads
 /// it, including strings inside arrays and nested objects, and it never reads the body only to
@@ -53,7 +56,29 @@ impl TrimStrings {
             .map(str::to_owned)
             .chain(fields.into_iter().map(Into::into))
             .collect();
-        let transform = build_trim_transform(Arc::clone(&except));
+        Self::trimming_with(except, trimmed_by_default)
+    }
+
+    /// Trim the characters `trims` accepts instead of whitespace and NUL, still at both ends only
+    /// and still except the same fields. Use it when the input has to come out exactly as another
+    /// implementation trims it: PHP's `Str::trim`, which Laravel's own `TrimStrings` uses, also
+    /// trims invisible characters such as a zero-width space, a byte order mark, or a soft hyphen.
+    ///
+    /// ```
+    /// use laravel::http::MiddlewareConfig;
+    /// use laravel::http::middleware::TrimStrings;
+    ///
+    /// fn configure(middleware: &mut MiddlewareConfig) {
+    ///     middleware.replace(TrimStrings::default().trimming(|c| matches!(c, ' ' | '\t' | '\n' | '\u{200B}')));
+    /// }
+    /// ```
+    #[must_use]
+    pub fn trimming(self, trims: fn(char) -> bool) -> Self {
+        Self::trimming_with(self.except, trims)
+    }
+
+    fn trimming_with(except: Arc<[String]>, trims: fn(char) -> bool) -> Self {
+        let transform = build_trim_transform(Arc::clone(&except), trims);
         Self { except, transform }
     }
 
@@ -79,11 +104,16 @@ fn defer_transform(transform: &Transform, request: &mut axum::extract::Request, 
         .push(transform.clone());
 }
 
-fn build_trim_transform(except: Arc<[String]>) -> Transform {
+/// What `TrimStrings` trims unless [`TrimStrings::trimming`] says otherwise: whitespace and NUL.
+fn trimmed_by_default(c: char) -> bool {
+    c.is_whitespace() || c == '\0'
+}
+
+fn build_trim_transform(except: Arc<[String]>, trims: fn(char) -> bool) -> Transform {
     Transform::Strings(Arc::new(move |path, value| {
         value.trim_in_place(
             || !except.iter().any(|field| path.resembles(field)),
-            |string| string.trim_matches(|c: char| c.is_whitespace() || c == '\0'),
+            |string| string.trim_matches(trims),
         );
     }))
 }
@@ -200,6 +230,49 @@ mod tests {
         assert_eq!(
             input,
             InputValue::from(json!({ "password": " pw ", "secret": " s ", "name": "n" }))
+        );
+    }
+
+    #[test]
+    fn trimming_trims_the_given_characters_instead() {
+        fn zero_width_or_space(c: char) -> bool {
+            matches!(c, ' ' | '\u{200B}' | '\u{FEFF}')
+        }
+        let mut input = InputValue::from(json!({
+            "name": "\u{200B} Taylor \u{FEFF}",
+            "inner": "a\u{200B}b",
+            "ideographic": "\u{3000}x\u{3000}",
+            "tab": "\ty\t",
+            "password": "\u{200B}pw",
+            "secret": " s ",
+            "tags": ["\u{FEFF}a", "\u{200B}"],
+        }));
+
+        TrimStrings::except(["secret"])
+            .trimming(zero_width_or_space)
+            .transform
+            .apply_value(&mut input);
+        ConvertEmptyStringsToNull::default().transform.apply_value(&mut input);
+
+        assert_eq!(
+            input,
+            InputValue::from(json!({
+                "name": "Taylor",
+                "inner": "a\u{200B}b",
+                "ideographic": "\u{3000}x\u{3000}",
+                "tab": "\ty\t",
+                "password": "\u{200B}pw",
+                "secret": " s ",
+                "tags": ["a", null],
+            }))
+        );
+
+        let mut input = InputValue::from(json!({ "ideographic": "\u{3000}x\u{3000}" }));
+        TrimStrings::default().transform.apply_value(&mut input);
+        assert_eq!(
+            input,
+            InputValue::from(json!({ "ideographic": "x" })),
+            "by default all whitespace"
         );
     }
 

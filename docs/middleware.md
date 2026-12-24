@@ -317,6 +317,12 @@ use laravel::http::middleware::{ConvertEmptyStringsToNull, PreventRequestForgery
 })
 ```
 
+`TrimStrings` trims whitespace and NUL bytes. If your input has to be trimmed exactly as another application trims it, `trimming` gives the characters to trim instead, still at both ends only and still leaving the passwords and the fields you named alone:
+
+```rust
+middleware.replace(TrimStrings::default().trimming(|c| matches!(c, ' ' | '\t' | '\n' | '\u{200B}')));
+```
+
 Your `with_middleware` closure runs after every [package](packages.md#service-providers) adds its middleware, so you may use `replace` and `remove` on a package's middleware too.
 
 <a name="trusting-proxies"></a>
