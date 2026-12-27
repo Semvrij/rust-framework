@@ -1360,6 +1360,31 @@ async fn hashes_with_other_rounds_are_upgraded_when_users_log_in() {
 }
 
 #[tokio::test]
+async fn bcrypt_hashes_are_upgraded_to_argon2id_when_users_log_in() {
+    let users = Arc::new(Users::default());
+    let app = configure(&users).with_env("HASH_DRIVER", "argon2id").create();
+    let older = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .create();
+    let mut bytes = [0_u8; 16];
+    getrandom::fill(&mut bytes).expect("OS randomness");
+    let secret = hex::encode(bytes);
+    let stored = older.scope(async || hash::make(&secret).await).await.unwrap();
+    users.add("taylor@example.com", Some(stored));
+
+    let response = log_in(&app, &secret, false).await;
+    response.assert_redirect_to("http://localhost/dashboard");
+
+    let upgraded = users.get("taylor@example.com").password.unwrap();
+    assert!(
+        upgraded.as_str().starts_with("$argon2id$v=19$m=1024,t=1,p=1$"),
+        "the hash was upgraded to argon2id"
+    );
+    assert!(hash::check(&secret, &upgraded).await);
+    app.get("/dashboard").with_cookies_from(&response).await.assert_ok();
+}
+
+#[tokio::test]
 async fn users_without_a_password_cant_log_in_with_one() {
     let users = Arc::new(Users::default());
     let app = app(&users);

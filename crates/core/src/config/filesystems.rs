@@ -1,11 +1,11 @@
-//! The `filesystems` configuration section, which holds the named local, S3, Laravel Cloud, and
-//! read-through disks.
+//! The `filesystems` configuration section, which holds the named local, S3, Laravel Cloud,
+//! read-through, and custom disks.
 
-use super::Env;
+use super::{DriverSettings, Env};
 use crate::time::ExactDuration;
 use jiff::ZonedDateTimeArithmetic;
 use serde::Deserialize;
-use std::{collections::BTreeMap, path::PathBuf, str::FromStr};
+use std::{collections::BTreeMap, fmt, path::PathBuf, str::FromStr};
 
 /// File storage: the default disk and the named disks.
 ///
@@ -101,6 +101,7 @@ impl Filesystems {
 
 /// Where a named disk stores its files.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum DiskConfig {
     /// Stores files in a directory on the server. Paths can't reach outside the disk's root.
     Local(LocalDisk),
@@ -111,6 +112,81 @@ pub enum DiskConfig {
     /// Stores files on a primary disk, and reads from a fallback disk for files that the primary
     /// doesn't have.
     ReadThrough(ReadThroughDisk),
+    /// Stores files with a driver that the application or a package registers by name. To learn
+    /// more, read [`DiskConfig::custom`].
+    Custom(CustomDisk),
+}
+
+impl DiskConfig {
+    /// Returns a disk that uses a driver registered with
+    /// [`Drivers::extend`](crate::storage::Drivers::extend).
+    ///
+    /// ```
+    /// use laravel::config::filesystems::{DiskConfig, Filesystems};
+    ///
+    /// let mut filesystems = Filesystems::default();
+    /// filesystems.add_disk("gcs", DiskConfig::custom("gcs"));
+    /// ```
+    ///
+    /// When several disks use the same driver with different options, give each disk its own
+    /// [settings](CustomDisk::settings).
+    pub fn custom(driver: impl Into<String>) -> CustomDisk {
+        CustomDisk {
+            driver: driver.into(),
+            settings: None,
+        }
+    }
+
+    /// Returns the name of the driver that stores the disk's files.
+    #[must_use]
+    pub fn driver(&self) -> &str {
+        match self {
+            Self::Local(_) => "local",
+            Self::S3(_) => "s3",
+            Self::LaravelCloud(_) => "laravel-cloud",
+            Self::ReadThrough(_) => "read-through",
+            Self::Custom(disk) => &disk.driver,
+        }
+    }
+}
+
+/// A disk that uses a driver the application or a package registers by name.
+///
+/// [`DiskConfig::custom`] returns one.
+#[derive(Debug, Clone)]
+#[must_use]
+pub struct CustomDisk {
+    /// The driver's name, matched case-insensitively.
+    pub driver: String,
+    /// The disk's own settings, which the driver's factory reads with
+    /// [`DiskDefinition::settings`](crate::storage::DiskDefinition::settings).
+    pub settings: Option<DriverSettings>,
+}
+
+impl CustomDisk {
+    /// Gives the disk settings of a type that the driver defines, for a driver that several disks
+    /// use with different options.
+    ///
+    /// ```
+    /// use laravel::config::filesystems::{DiskConfig, Filesystems};
+    ///
+    /// #[derive(Debug)]
+    /// struct GcsSettings {
+    ///     bucket: String,
+    /// }
+    ///
+    /// let mut filesystems = Filesystems::default();
+    /// filesystems.add_disk(
+    ///     "media",
+    ///     DiskConfig::custom("gcs").settings(GcsSettings {
+    ///         bucket: "acme-media".into(),
+    ///     }),
+    /// );
+    /// ```
+    pub fn settings<T: fmt::Debug + Send + Sync + 'static>(mut self, settings: T) -> Self {
+        self.settings = Some(DriverSettings::new(settings));
+        self
+    }
 }
 
 /// A disk that stores files in a directory on the server.
@@ -554,6 +630,12 @@ impl From<ReadThroughDisk> for DiskConfig {
     }
 }
 
+impl From<CustomDisk> for DiskConfig {
+    fn from(value: CustomDisk) -> Self {
+        Self::Custom(value)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -609,5 +691,29 @@ mod tests {
         assert!(matches!(filesystems.disks["s3"], DiskConfig::S3(_)));
         assert_eq!(filesystems.default, "local");
         assert!(env.validate().is_err());
+    }
+
+    #[test]
+    fn custom_disk_config_reports_its_driver_and_settings() {
+        #[derive(Debug)]
+        struct GcsSettings {
+            bucket: String,
+        }
+
+        let mut filesystems = Filesystems::default();
+        filesystems.add_disk(
+            "gcs",
+            DiskConfig::custom("gcs").settings(GcsSettings {
+                bucket: "acme-media".into(),
+            }),
+        );
+
+        assert_eq!(filesystems.disks["local"].driver(), "local");
+        assert_eq!(filesystems.disks["gcs"].driver(), "gcs");
+        let DiskConfig::Custom(custom) = &filesystems.disks["gcs"] else {
+            panic!("expected custom disk config");
+        };
+        let settings = DriverSettings::downcast::<GcsSettings>(custom.settings.as_ref(), "gcs").unwrap();
+        assert_eq!(settings.bucket, "acme-media");
     }
 }

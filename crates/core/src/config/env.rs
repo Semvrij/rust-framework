@@ -198,7 +198,7 @@ impl Env {
         Some(unquote(self.vars.get(key)?)).filter(|value| !is_blank(value))
     }
 
-    fn record(&self, key: &str, message: String) {
+    pub(super) fn record(&self, key: &str, message: String) {
         let mut problems = self.problems();
 
         if !problems.iter().any(|problem| problem.key == key) {

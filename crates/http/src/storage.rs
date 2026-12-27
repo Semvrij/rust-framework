@@ -2,6 +2,7 @@
 
 mod bucket;
 mod disk;
+mod driver;
 mod error;
 mod laravel_cloud;
 mod local;
@@ -14,6 +15,10 @@ pub mod web;
 
 use self::disk::{Backend, Store};
 pub use self::disk::{ByteStream, Contents, Disk, EntryStream, Metadata, ReadFile};
+use self::driver::Custom;
+pub use self::driver::{
+    ByteRange, DiskDefinition, Driver, Drivers, DriversInternals, EntryKind, Factories, TemporaryUrlOptions,
+};
 pub use self::error::{DeleteFailed, InvalidPath, NotFound, TooLarge};
 use self::local::{Fake, Local};
 #[cfg(feature = "s3")]
@@ -23,7 +28,7 @@ pub use self::web::{FileResponse, SignedRequest};
 use crate::{
     Result,
     config::filesystems::{DiskConfig, Filesystems},
-    container::Inject,
+    container::{Container, Inject},
     error::ErrorInternals as _,
 };
 /// The [aws-sdk-s3](https://docs.rs/aws-sdk-s3) crate, for building requests to send with an
@@ -48,7 +53,29 @@ use std::{
 pub struct StorageManager {
     config: Filesystems,
     base_path: PathBuf,
+    drivers: Factories,
+    services: Option<Container>,
     registry: Mutex<Registry>,
+}
+
+/// Methods that Laravel's own crates use to build a [`StorageManager`].
+///
+/// The `laravel` crate doesn't export this trait, so applications can't call these methods.
+pub trait StorageManagerInternals: Sized {
+    /// Creates a manager from the configuration, base path, registered drivers, and container.
+    fn with_drivers(config: &Filesystems, base_path: &Path, drivers: Factories, services: Container) -> Self;
+}
+
+impl StorageManagerInternals for StorageManager {
+    fn with_drivers(config: &Filesystems, base_path: &Path, drivers: Factories, services: Container) -> Self {
+        Self {
+            config: config.clone(),
+            base_path: base_path.into(),
+            drivers,
+            services: Some(services),
+            registry: Mutex::new(Registry::default()),
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -64,8 +91,47 @@ impl StorageManager {
         Self {
             config: config.clone(),
             base_path: base_path.into(),
+            drivers: Factories::default(),
+            services: None,
             registry: Mutex::new(Registry::default()),
         }
+    }
+
+    /// Adds a disk backed by `driver` under `name`, or replaces the disk with that name. Handles
+    /// already returned keep the disk they had.
+    ///
+    /// ```
+    /// use laravel::{Application, storage::{ByteStream, Driver, EntryKind, EntryStream, Metadata, NotFound, ReadFile, StorageManager}};
+    /// # struct MyDriver;
+    /// # impl Driver for MyDriver {
+    /// #     async fn read(&self, path: &str) -> laravel::Result<ReadFile> { Err(NotFound::new(path).into()) }
+    /// #     async fn write(&self, _: &str, _: ByteStream) -> laravel::Result<()> { Ok(()) }
+    /// #     async fn metadata(&self, path: &str) -> laravel::Result<Metadata> { Err(NotFound::new(path).into()) }
+    /// #     async fn delete(&self, _: &str) -> laravel::Result<()> { Ok(()) }
+    /// #     async fn list(&self, _: &str, _: EntryKind, _: bool) -> laravel::Result<EntryStream> {
+    /// #         Ok(Box::pin(laravel::stream::empty()))
+    /// #     }
+    /// #     async fn delete_directory(&self, _: &str) -> laravel::Result<()> { Ok(()) }
+    /// # }
+    ///
+    /// Application::configure().booted(|app| async move {
+    ///     app.resolve::<StorageManager>().await?.add_disk("archive", MyDriver);
+    ///     Ok(())
+    /// });
+    /// ```
+    pub fn add_disk(&self, name: impl Into<String>, driver: impl Driver) {
+        let name = name.into();
+        let disk = Disk(Arc::new(Backend::Store(Store::Custom(Arc::new(Custom::ready(
+            name.clone(),
+            Arc::new(driver),
+        ))))));
+        let replaced = self
+            .registry
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .disks
+            .insert(name, disk);
+        drop(replaced);
     }
 
     /// Returns the disk with this name. The first lookup creates the disk, and later lookups
@@ -97,7 +163,7 @@ impl StorageManager {
         let config = self.config.disks.get(name).ok_or_else(|| error::unknown_disk(name))?;
 
         visiting.push(name.into());
-        let disk = self.open(config, |name| self.resolve(name, disks, visiting))?;
+        let disk = self.open(Some(name), config, |name| self.resolve(name, disks, visiting))?;
         visiting.pop();
 
         disks.insert(name.into(), disk.clone());
@@ -133,16 +199,39 @@ impl StorageManager {
     ///
     /// # Errors
     ///
-    /// Fails when the configuration is invalid or names a disk that isn't defined.
+    /// Fails when the configuration is invalid, names a disk that isn't defined, or names a custom
+    /// driver that isn't registered.
     #[track_caller]
     pub fn build(&self, config: impl Into<DiskConfig>) -> Result<Disk> {
         let caller = Location::caller();
 
-        self.open(&config.into(), |name| self.disk(name))
+        self.open(None, &config.into(), |name| self.disk(name))
             .map_err(|error| error.returned_at(caller))
     }
 
-    fn open(&self, config: &DiskConfig, mut named: impl FnMut(&str) -> Result<Disk>) -> Result<Disk> {
+    fn open(
+        &self,
+        name: Option<&str>,
+        config: &DiskConfig,
+        mut named: impl FnMut(&str) -> Result<Disk>,
+    ) -> Result<Disk> {
+        let driver = config.driver().to_ascii_lowercase();
+        if let Some(factory) = self.drivers.0.get(&driver) {
+            let services = self.services.clone().ok_or_else(|| {
+                error::config(format!(
+                    "disk driver `{}` needs an application container",
+                    config.driver()
+                ))
+            })?;
+            return Ok(Disk(Arc::new(Backend::Store(Store::Custom(Arc::new(Custom::lazy(
+                name,
+                driver,
+                config,
+                Arc::clone(factory),
+                services,
+            )))))));
+        }
+
         let backend = match config {
             DiskConfig::Local(config) => {
                 if config.root.as_os_str().is_empty() {
@@ -182,6 +271,18 @@ impl StorageManager {
                 fallback: named(&config.fallback)?,
                 promotion: config.promotion,
             },
+            DiskConfig::Custom(custom) => {
+                return Err(error::config(format!(
+                    "disk driver `{}` isn't registered",
+                    custom.driver
+                )));
+            }
+            _ => {
+                return Err(error::config(format!(
+                    "disk driver `{}` isn't supported",
+                    config.driver()
+                )));
+            }
         };
         Ok(Disk(Arc::new(backend)))
     }
@@ -206,11 +307,14 @@ impl StorageManager {
         let config = match self.config.disks.get(name) {
             Some(DiskConfig::Local(config)) => Some(config),
             Some(_) => None,
+            None if registry.disks.contains_key(name) => None,
             None => return Err(error::unknown_disk(name)),
         };
         let local = Local::fake(Fake::new(name)?, config);
         let disk = Disk(Arc::new(Backend::Store(Store::Local(Arc::new(local)))));
-        registry.disks.insert(name.into(), disk.clone());
+        let replaced = registry.disks.insert(name.into(), disk.clone());
+        drop(registry);
+        drop(replaced);
         Ok(FakeDisk(disk))
     }
 }

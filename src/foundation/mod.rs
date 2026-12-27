@@ -55,6 +55,7 @@ use crate::queue::QueueManagerInternals as _;
 use crate::routing::assets::Assets;
 use crate::routing::{RouteTable, Routing, table};
 use crate::schedule::{Schedule, ScheduleInternals as _};
+use crate::storage::{StorageManager, StorageManagerInternals as _};
 use crate::task::Ticks;
 use crate::view::{ViewConfig, ViewConfigInternals as _};
 use laravel_cache::cache::DriversInternals as _;
@@ -63,6 +64,7 @@ pub use laravel_core::foundation::Host;
 use laravel_feature::feature::DriversInternals as _;
 use laravel_http::auth::AuthConfigInternals as _;
 use laravel_http::session::DriversInternals as _;
+use laravel_http::storage::DriversInternals as _;
 use laravel_notifications::mail::DriversInternals as _;
 use laravel_queue::queue::DriversInternals as _;
 use laravel_workflow::workflow::DriversInternals as _;
@@ -412,6 +414,9 @@ impl ApplicationBuilder {
     /// | --- | --- |
     /// | `APP_DEBUG` | `true` |
     /// | `APP_KEY` | A new key for each application |
+    /// | `ARGON_MEMORY` | `1024` |
+    /// | `ARGON_THREADS` | `1` |
+    /// | `ARGON_TIME` | `1` |
     /// | `BCRYPT_ROUNDS` | `4` |
     /// | `BROADCAST_CONNECTION` | `discard` |
     /// | `CACHE_STORE` | `memory` |
@@ -442,6 +447,9 @@ impl ApplicationBuilder {
         }
         env.set_fallbacks([
             ("APP_DEBUG", "true"),
+            ("ARGON_MEMORY", "1024"),
+            ("ARGON_THREADS", "1"),
+            ("ARGON_TIME", "1"),
             ("BCRYPT_ROUNDS", "4"),
             ("BROADCAST_CONNECTION", "discard"),
             ("CACHE_STORE", "memory"),
@@ -1147,6 +1155,9 @@ fn register(
     let cache_drivers = std::mem::take(&mut registrar.cache)
         .register(&registrar.services)
         .map_err(|error| StartupError::Cache(error.to_string()))?;
+    let storage_drivers = std::mem::take(&mut registrar.storage)
+        .register(&registrar.services)
+        .map_err(StartupError::Storage)?;
     #[cfg(feature = "search")]
     {
         let settings = config
@@ -1180,7 +1191,7 @@ fn register(
     crate::sms::validate(config).map_err(StartupError::Sms)?;
     let social = std::mem::take(&mut registrar.social).build(config);
     registrar.part(social);
-    crate::hash::valid_rounds(config.hashing.rounds).map_err(StartupError::Hashing)?;
+    crate::hash::validate_config(&config.hashing).map_err(StartupError::Hashing)?;
 
     registrar.commands.validate().map_err(StartupError::Commands)?;
     let schedule = std::mem::take(&mut registrar.schedule);
@@ -1198,6 +1209,7 @@ fn register(
         auth_pages,
         auth_problems,
         cache: cache_drivers,
+        storage: storage_drivers,
         mail: mail_drivers,
         queue: queue_drivers,
         workflow: workflow_drivers,
@@ -1250,6 +1262,7 @@ fn assemble(
         auth_pages,
         mut auth_problems,
         cache,
+        storage,
         mail,
         queue,
         workflow,
@@ -1344,6 +1357,15 @@ fn assemble(
         );
         shared.services.insert(Arc::new(manager));
     }
+    if let Some(factories) = storage {
+        let manager = StorageManager::with_drivers(
+            &shared.config.filesystems,
+            &shared.config.app.base_path,
+            factories,
+            shared.services.container(),
+        );
+        shared.services.insert(Arc::new(manager));
+    }
     let mail = crate::mail::MailManager::new(&shared.config.mail, &mail, &shared.services.container());
     shared.services.insert(Arc::new(mail));
     if !queue_bound {
@@ -1405,6 +1427,7 @@ struct Registered {
     auth_pages: crate::auth::Pages,
     auth_problems: Vec<String>,
     cache: Option<crate::cache::Factories>,
+    storage: Option<crate::storage::Factories>,
     mail: crate::mail::Factories,
     queue: crate::queue::Factories,
     workflow: crate::workflow::Factories,
@@ -1434,6 +1457,9 @@ pub enum StartupError {
     /// A cache store uses a driver that isn't registered.
     #[error("the application's cache stores are invalid: {0}")]
     Cache(String),
+    /// A storage disk uses a driver that isn't registered.
+    #[error("the application's storage disks are invalid: {0}")]
+    Storage(String),
     /// The configured search engine names a driver that isn't registered.
     #[error("the application's search engine is invalid: {0}")]
     Search(String),

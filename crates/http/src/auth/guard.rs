@@ -1033,7 +1033,9 @@ impl<U: Authenticatable> Auth<U> {
             user => return Ok(Checked::Invalid(user)),
         };
 
-        if user.auth_password().is_some_and(hash::needs_rehash) && password.as_str().len() <= MAX_PASSWORD_BYTES {
+        if user.auth_password().is_some_and(hash::needs_rehash)
+            && (!hash::enforce_max_password_bytes() || password.as_str().len() <= MAX_PASSWORD_BYTES)
+        {
             let rehashed = hash::make(password).await?;
             provider.update_password(&user, &rehashed).await?;
 

@@ -230,7 +230,6 @@ pub(super) fn framework() -> Providers {
     providers.add(crate::oauth::OAuthServiceProvider);
     #[cfg(feature = "mcp")]
     providers.add(crate::mcp::McpServiceProvider);
-    providers.add(super::providers::StorageServiceProvider);
     providers.add(super::providers::ClientServiceProvider);
     providers.add(super::providers::AuthServiceProvider);
     providers.add(super::providers::EventsServiceProvider);

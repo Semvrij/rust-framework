@@ -137,6 +137,7 @@ pub enum Event<T = String> {
     /// A generation step completed.
     StepFinish(Step),
     /// Stream finished with the complete typed [`Response<T>`].
+    #[serde(rename = "stream_end")]
     Finished(Response<T>),
 }
 
