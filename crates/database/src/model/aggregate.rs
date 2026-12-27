@@ -355,22 +355,10 @@ impl Aggregate {
         }
     }
 
-    /// Puts a known `exists` boolean directly into `aggregates`.
-    pub(super) fn put_exists(aggregates: &mut Aggregates, exists: bool) {
-        aggregates.exists = Some(exists);
-    }
-
-    /// Puts the value computed for one parent into its relation field. The `row` is the parent's
-    /// aggregate row, or `None` when the parent has no related rows.
-    pub(super) fn put(&self, aggregates: &mut Aggregates, row: Option<&Row>) -> Result<()> {
-        self.put_from(aggregates, row, AGGREGATE)
-    }
-
-    /// Like [`Self::put`], reading the computed column under `alias`.
+    /// Reads the aggregate under `alias`, using its default when the parent has no related rows.
     pub(super) fn put_from(&self, aggregates: &mut Aggregates, row: Option<&Row>, alias: &str) -> Result<()> {
-        let count = || -> Result<u64> { row.map_or(Ok(0), |row| row.try_get(alias)) };
         match self {
-            Self::Count => aggregates.count = Some(count()?),
+            Self::Count => aggregates.count = Some(row.map_or(Ok(0), |row| row.try_get(alias))?),
             Self::Exists => aggregates.exists = Some(row.map_or(Ok(false), |row| row.try_get(alias))?),
             Self::Column {
                 function, name, decode, ..

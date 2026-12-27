@@ -640,6 +640,8 @@ pub struct Field<'a> {
     /// Path segments of `object`, so confirmation redaction never splits map keys containing `.`.
     parent_segments: &'a [String],
     rules: &'a Rules,
+    /// The rules being checked on this field itself.
+    own_rules: &'a [Rule],
     presentation: &'a Presentation,
     pub(super) request: Option<&'a Request>,
     message_override: Option<&'a str>,
@@ -798,6 +800,14 @@ impl<'a> Field<'a> {
     pub(super) fn label_of(&self, name: &str) -> Option<String> {
         let relative = name.strip_prefix(self.scope)?;
         self.rules.label_for(relative.strip_prefix('.').unwrap_or(relative))
+    }
+
+    pub(super) fn date_formats(&self) -> &'a [String] {
+        self.own_rules.iter().find_map(Rule::date_formats).unwrap_or_default()
+    }
+
+    pub(super) fn other_date_formats(&self, name: &str) -> Option<Vec<String>> {
+        self.rules.date_formats_for(name)
     }
 
     pub(super) fn other_decoded(&self, name: &str) -> DecodedRef<'a> {
@@ -1484,20 +1494,25 @@ impl Rules {
     ) -> std::pin::Pin<Box<dyn Future<Output = crate::Result<()>> + Send + 'a>> {
         Box::pin(async move {
             let parent = walk.snapshot();
-            // A dotted limit can appear after the nested schema that checks the items. Resolve it
-            // before descending, but leave its error in the normal rule order and Precognition scope.
+            // A dotted limit can follow its nested schema. Resolve it before descending, but report...
+            // the error in the usual rule order and Precognition scope...
             let previous_limits = validation.oversized.len();
             for (name, definition) in &self.0 {
                 if !name.contains('.') && validation.only.is_none() {
                     continue;
                 }
-                if let Some(limit) = definition.rules.iter().filter_map(Rule::item_limit).min() {
-                    let (name, value) = self.submitted_for(name, definition, object);
-                    if collections::raw_item_count(value).is_some_and(|count| count > limit) {
-                        validation.oversized.push(child_path(walk.dotted(), &name));
-                    }
+                let Some(limit) = definition.rules.iter().filter_map(Rule::item_limit).min() else {
+                    continue;
+                };
+                let (name, value) = self.submitted_for(name, definition, object);
+                if value
+                    .and_then(collections::raw_item_count)
+                    .is_some_and(|count| count > limit)
+                {
+                    validation.oversized.push(child_path(walk.dotted(), &name));
                 }
             }
+
             for (declared_name, definition) in &self.0 {
                 if validation.errors.is_full() {
                     break;
@@ -1562,23 +1577,20 @@ impl Rules {
                     }
 
                     let transformed_value = transformed_text(&decoded_ref, raw_value);
-                    let should_descend = {
-                        let value = transformed_value.as_ref().or(raw_value);
-                        let field = Field {
-                            key: Some(name),
-                            is_option,
-                            confirm,
-                            ..ctx.field(walk, owner, &definition.presentation, value, &decoded_ref)
-                        };
-                        if (definition.sometimes && !field.is_present())
-                            || !validate_rules(&definition.rules, definition.nullable, &field, validation).await?
-                        {
-                            false
-                        } else {
-                            field.is_present() && !(decoded_ref.is_null() && definition.nullable)
-                        }
+                    let value = transformed_value.as_ref().or(raw_value);
+                    let field = Field {
+                        key: Some(name),
+                        is_option,
+                        confirm,
+                        ..ctx.field(walk, owner, &definition.presentation, value, &decoded_ref)
                     };
-                    if !should_descend {
+                    if definition.sometimes && !field.is_present() {
+                        return Ok(());
+                    }
+                    if !validate_rules(&definition.rules, definition.nullable, &field, validation).await?
+                        || !field.is_present()
+                        || (decoded_ref.is_null() && definition.nullable)
+                    {
                         return Ok(());
                     }
 
@@ -1891,6 +1903,18 @@ impl Rules {
         }
         None
     }
+
+    fn date_formats_for(&self, path: &str) -> Option<Vec<String>> {
+        self.0.iter().find_map(|(declared_name, definition)| {
+            definition.names(declared_name).find_map(|name| {
+                if path == name {
+                    return definition.rules.iter().find_map(Rule::date_formats).map(<[_]>::to_vec);
+                }
+                let rest = path.strip_prefix(name)?.strip_prefix('.')?;
+                definition.resolved_schema()?.date_formats_for(Some(rest))
+            })
+        })
+    }
 }
 
 struct ValidateContext<'a> {
@@ -1921,6 +1945,7 @@ impl ValidateContext<'_> {
             scope: walk.scope(owner.scope),
             parent_segments: walk.parent_segments(owner.scope),
             rules: owner.rules,
+            own_rules: &[],
             presentation,
             request: self.request,
             message_override: None,
@@ -2628,6 +2653,19 @@ impl Schema {
             Self::Values(_) | Self::Password => None,
         }
     }
+
+    /// The date formats declared at `path` inside this schema, or on the schema itself without a path.
+    fn date_formats_for(&self, path: Option<&str>) -> Option<Vec<String>> {
+        match (self, path) {
+            (Self::Values(rules) | Self::And(rules, _), None) => {
+                rules.iter().find_map(Rule::date_formats).map(<[_]>::to_vec)
+            }
+            (Self::Nullable(inner) | Self::And(_, inner), _) => inner.date_formats_for(path),
+            (Self::Object(rules), Some(path)) => rules.date_formats_for(path),
+            (Self::List(inner) | Self::Map(inner), Some(path)) => inner.date_formats_for(split_segment(path).1),
+            _ => None,
+        }
+    }
 }
 
 fn split_segment(path: &str) -> (&str, Option<&str>) {
@@ -2736,8 +2774,7 @@ pub(crate) struct Validation {
     stopped: Vec<String>,
     presentations: IndexMap<String, Presentation>,
     submitted_paths: IndexMap<String, String>,
-    // Paths that `merge_decode_errors` or `reject` may look up afterwards.
-    // Empty on valid requests with no conflicts, avoiding per-item allocations.
+    // Only decode errors and conflicts need these lookups, so valid requests avoid per-item allocations...
     needed_exact: HashSet<String>,
     needed_prefixes: HashSet<String>,
     ancestor_failed: bool,
@@ -3016,6 +3053,10 @@ async fn validate_matching_rules(
     if !selected && !rules.iter().any(Rule::reports_on_items) {
         return Ok(true);
     }
+    let field = &Field {
+        own_rules: rules,
+        ..*field
+    };
     let bail = rules.iter().any(Rule::is_bail);
     for rule in rules {
         if !filter(rule) || (!selected && !rule.reports_on_items()) {
@@ -3220,7 +3261,6 @@ mod tests {
         assert!(only.matches("tags.ab"));
         assert!(!only.matches("tags.a"));
 
-        // Thousands of wildcards must match cleanly without compiling a regex NFA/DFA.
         let huge = (0..4_000).map(|i| format!("*.f{i}.*")).collect::<Vec<_>>().join(",");
         let only = ValidateOnly::new(&huge);
         assert!(only.matches("a.f3999.b"));

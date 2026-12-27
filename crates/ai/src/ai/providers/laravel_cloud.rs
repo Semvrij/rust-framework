@@ -18,7 +18,7 @@ use crate::ai::error::UnsupportedAttachment;
 use crate::ai::message::{AttachmentSource, ContentPart, Message, Role};
 use crate::ai::provider::{ClassificationProvider, EmbeddingProvider, TextProvider};
 use crate::ai::step::{ProviderOptions, StepEvent, StepRequest, StepResponse, StepStream};
-use crate::ai::tool::ToolDefinition;
+use crate::ai::tool::{ToolDefinition, ToolOutput};
 use crate::{Error, Result};
 
 pub(crate) struct LaravelCloudProvider {
@@ -40,6 +40,7 @@ impl LaravelCloudProvider {
             api_key: config.api_key.clone(),
             base_url: format!("{root}/v1/anthropic/v1"),
             version: config.version.clone(),
+            headers: config.headers.clone(),
             default_model: config.default_model.clone(),
             cheapest_model: config.cheapest_model.clone(),
             smartest_model: config.smartest_model.clone(),
@@ -58,8 +59,7 @@ impl LaravelCloudProvider {
             ..OpenAi::default()
         };
 
-        let anthropic =
-            AnthropicProvider::for_laravel_cloud(name, anthropic_config, config.anthropic_beta, config.headers.clone());
+        let anthropic = AnthropicProvider::for_laravel_cloud(name, anthropic_config, config.anthropic_beta);
         let open_responses = OpenAiProvider::for_laravel_cloud(name, openai_config, config.headers);
 
         Self {
@@ -262,16 +262,30 @@ fn catalog_anthropic_model(model: &str) -> String {
 fn validate_attachments(provider: &str, messages: &[Message]) -> Result<()> {
     for message in messages {
         for part in &message.content {
-            let ContentPart::Attachment(attachment) = part else {
-                continue;
-            };
-            if matches!(attachment.source, AttachmentSource::Url { .. }) {
-                return Err(UnsupportedAttachment::unprocessable(
-                    provider,
-                    "The Laravel Cloud AI gateway does not support remote file URLs. Attach the file contents instead.",
-                ));
+            match part {
+                ContentPart::Attachment(attachment) => reject_url_attachment(provider, &attachment.source)?,
+                ContentPart::ToolResult(result) => {
+                    if let ToolOutput::Content(parts) = &result.output {
+                        for nested in parts {
+                            if let ContentPart::Attachment(attachment) = nested {
+                                reject_url_attachment(provider, &attachment.source)?;
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
         }
+    }
+    Ok(())
+}
+
+fn reject_url_attachment(provider: &str, source: &AttachmentSource) -> Result<()> {
+    if matches!(source, AttachmentSource::Url { .. }) {
+        return Err(UnsupportedAttachment::unprocessable(
+            provider,
+            "The Laravel Cloud AI gateway does not support remote file URLs. Attach the file contents instead.",
+        ));
     }
     Ok(())
 }

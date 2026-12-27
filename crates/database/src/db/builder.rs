@@ -360,11 +360,20 @@ impl Builder {
 impl<M> Builder<M> {
     #[doc(hidden)]
     pub fn new(on: On, from: Source) -> Self {
+        Self::from_select(on, Select::new(from), false, None)
+    }
+
+    fn from_select(
+        on: On,
+        select: Select,
+        use_write_connection: bool,
+        called_at: Option<&'static Location<'static>>,
+    ) -> Self {
         Self {
             on,
-            select: Select::new(from),
-            use_write_connection: false,
-            called_at: None,
+            select,
+            use_write_connection,
+            called_at,
             eager: Vec::new(),
             creates: Creates::default(),
             timestamps: Timestamps::default(),
@@ -376,48 +385,21 @@ impl<M> Builder<M> {
     /// This query with another model type, such as `Builder<()>` to map a model's rows. It loads no
     /// relations and creates no rows.
     pub(crate) fn retyped<N>(&self) -> Builder<N> {
-        Builder {
-            on: self.on.clone(),
-            select: self.select.clone(),
-            use_write_connection: self.use_write_connection,
-            called_at: self.called_at,
-            eager: Vec::new(),
-            creates: Creates::default(),
-            timestamps: Timestamps::default(),
-            model_table: None,
-            model: PhantomData,
-        }
+        Builder::from_select(
+            self.on.clone(),
+            self.select.clone(),
+            self.use_write_connection,
+            self.called_at,
+        )
     }
 
-    /// Consumes this query into an untyped `Builder<()>` without cloning `on` or `select`.
     pub(crate) fn into_untyped(self) -> Builder {
-        Builder {
-            on: self.on,
-            select: self.select,
-            use_write_connection: self.use_write_connection,
-            called_at: self.called_at,
-            eager: Vec::new(),
-            creates: Creates::default(),
-            timestamps: Timestamps::default(),
-            model_table: None,
-            model: PhantomData,
-        }
+        Builder::from_select(self.on, self.select, self.use_write_connection, self.called_at)
     }
 
-    /// Transforms this query's `Select` using an untyped `Builder` helper without cloning `on` or `Select`.
+    /// Apply an untyped query's connection and clauses while keeping this query's model settings.
     pub(crate) fn map_select(mut self, f: impl FnOnce(Builder) -> Builder) -> Self {
-        let placeholder = Select::new(Source::from(""));
-        let untyped = Builder {
-            on: std::mem::replace(&mut self.on, On::Default),
-            select: std::mem::replace(&mut self.select, placeholder),
-            use_write_connection: self.use_write_connection,
-            called_at: self.called_at,
-            eager: Vec::new(),
-            creates: Creates::default(),
-            timestamps: Timestamps::default(),
-            model_table: None,
-            model: PhantomData,
-        };
+        let untyped = Builder::from_select(self.on, self.select, self.use_write_connection, self.called_at);
         let result = f(untyped);
         self.on = result.on;
         self.select = result.select;

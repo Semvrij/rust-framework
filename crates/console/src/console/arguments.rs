@@ -6,7 +6,7 @@ use std::ffi::OsString;
 use clap::error::{ContextKind, ContextValue};
 use clap::parser::ValueSource;
 
-use super::{Console, ConsoleInternals as _, Verbosity};
+use super::{Console, ConsoleInternals as _};
 use crate::errors::cloud::redact;
 
 /// The global options every command accepts, as long and short names.
@@ -64,7 +64,7 @@ pub(super) fn render_parse_error(
 
     let mut parser = without_display_actions(with_local_verbosity(definition.clone())).ignore_errors(true);
     if let Ok(matches) = parser.try_get_matches_from_mut(arguments) {
-        console.set_verbosity(Verbosity::from_matches(&matches));
+        console.apply_verbosity(&matches);
 
         if error.kind() == clap::error::ErrorKind::DisplayHelp {
             let help = if matches.subcommand().is_some() {

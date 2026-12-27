@@ -15,7 +15,7 @@ use laravel::validation::InvalidInput;
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::support::{TempDir, WithDir};
+use crate::support::{Lines, TempDir, WithDir};
 
 use self::refunds::Refund;
 
@@ -450,7 +450,7 @@ async fn failures_can_be_reported_without_failing_the_request() {
 
 #[test]
 fn reporting_outside_the_application_logs_the_error() {
-    let (lines, _guard) = crate::support::Lines::capture();
+    let (lines, _guard) = Lines::capture();
 
     laravel::report(std::io::Error::other("no application here"));
 
@@ -672,6 +672,25 @@ fn fallback_injection_routes(route: &mut Router) {
     route.fallback(injected_handler);
 }
 
+async fn assert_error_location(app: &Application, path: &str, message: &str, line: u32) {
+    let (logs, _guard) = Lines::capture();
+    app.get(path)
+        .await
+        .assert_internal_server_error()
+        .assert_see(message)
+        .assert_see_html(&format!(
+            r#"aria-current="true"><span class="line-number">{line}</span>"#
+        ));
+
+    let log = logs.report();
+    let location = log["fields"]["location"].as_str().unwrap();
+    assert!(location.starts_with(&format!("tests/errors.rs:{line}:")), "{log}");
+
+    let json = app.get(path).header("accept", "application/json").await.json();
+    assert_eq!(json["file"], "tests/errors.rs", "{path}");
+    assert_eq!(json["line"], line, "{path}");
+}
+
 #[tokio::test]
 async fn missing_services_point_to_the_application_call() {
     let factory_line = line!() + 1;
@@ -701,22 +720,7 @@ async fn missing_services_point_to_the_application_call() {
         ("/injected-resource", RESOURCE_INJECTION_LINE),
         ("/fallback", FALLBACK_INJECTION_LINE),
     ] {
-        let (logs, _guard) = crate::logging::Lines::capture();
-        app.get(path)
-            .await
-            .assert_internal_server_error()
-            .assert_see("MissingGateway")
-            .assert_see_html(&format!(
-                r#"aria-current="true"><span class="line-number">{line}</span>"#
-            ));
-
-        let log = logs.report();
-        let location = log["fields"]["location"].as_str().unwrap();
-        assert!(location.starts_with(&format!("tests/errors.rs:{line}:")), "{log}");
-
-        let json = app.get(path).header("accept", "application/json").await.json();
-        assert_eq!(json["file"], "tests/errors.rs");
-        assert_eq!(json["line"], line);
+        assert_error_location(&app, path, "MissingGateway", line).await;
     }
 
     for path in ["/factory", "/factory-explicit"] {
@@ -756,17 +760,7 @@ async fn missing_views_point_to_where_the_view_was_created() {
         ("/missing-view", MISSING_VIEW_LINE),
         ("/view-shortcut", MISSING_VIEW_ROUTE_LINE),
     ] {
-        app.get(path)
-            .await
-            .assert_internal_server_error()
-            .assert_see("missing-diagnostic-page")
-            .assert_see_html(&format!(
-                r#"aria-current="true"><span class="line-number">{line}</span>"#
-            ));
-
-        let json = app.get(path).header("accept", "application/json").await.json();
-        assert_eq!(json["file"], "tests/errors.rs");
-        assert_eq!(json["line"], line);
+        assert_error_location(&app, path, "missing-diagnostic-page", line).await;
     }
 }
 
@@ -804,22 +798,8 @@ async fn undefined_database_connections_point_to_the_application_call() {
         ("/named", named_line, "missing-analytics"),
         ("/default", default_line, "missing-default"),
     ] {
-        let (logs, _guard) = crate::logging::Lines::capture();
-        app.get(path)
-            .await
-            .assert_internal_server_error()
-            .assert_see(&format!("database connection `{name}` isn't defined"))
-            .assert_see_html(&format!(
-                r#"aria-current="true"><span class="line-number">{line}</span>"#
-            ));
-
-        let log = logs.report();
-        let location = log["fields"]["location"].as_str().unwrap();
-        assert!(location.starts_with(&format!("tests/errors.rs:{line}:")), "{log}");
-
-        let json = app.get(path).header("accept", "application/json").await.json();
-        assert_eq!(json["file"], "tests/errors.rs");
-        assert_eq!(json["line"], line);
+        let message = format!("database connection `{name}` isn't defined");
+        assert_error_location(&app, path, &message, line).await;
     }
 }
 
@@ -1632,7 +1612,7 @@ fn received(lines: &Mutex<Vec<String>>, count: usize) -> Vec<serde_json::Value> 
 #[tokio::test]
 async fn laravel_cloud_receives_reported_errors_with_their_request() {
     let (app, lines) = monitored_app(r#"{"stop":false,"redact_headers":["Authorization"]}"#);
-    let (logs, _guard) = crate::support::Lines::capture();
+    let (logs, _guard) = Lines::capture();
 
     app.post("/orders/7?coupon=spring")
         .with_ip([203, 0, 113, 7])
@@ -1836,7 +1816,7 @@ async fn work_that_a_command_runs_in_a_context_of_its_own_doesnt_report_as_the_c
 #[tokio::test]
 async fn laravel_cloud_stops_errors_it_receives_from_being_logged() {
     let (app, lines) = monitored_app("{}");
-    let (logs, _guard) = crate::support::Lines::capture();
+    let (logs, _guard) = Lines::capture();
 
     app.post("/orders/7").await.assert_internal_server_error();
 

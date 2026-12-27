@@ -15,7 +15,7 @@ use laravel::str::random;
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
 use laravel::time::{Timestamp, ToSpan};
-use laravel::validation::{Valid, Validate, ValidatesRequest, invalid};
+use laravel::validation::{Valid, Validate, ValidatesRequest};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -70,10 +70,7 @@ impl ValidatesRequest for Credentials {
 }
 
 async fn issue(auth: Auth<User>, Valid(form): Valid<Credentials>) -> laravel::Result<Json<Value>> {
-    let Some(user) = auth.validate(&form.email, &form.password).await? else {
-        invalid!(email => "These credentials do not match our records.");
-    };
-
+    let user = auth.validate(&form.email, &form.password).await?;
     let token = PersonalAccessToken::create(&user, "iPhone").await?;
 
     Ok(Json(json!({ "token": token.plain_text() })))
@@ -1000,7 +997,6 @@ async fn user_token_can_works_in_policies_for_tokens_sessions_and_tests() -> lar
     let read_only = token_for(&app, &taylor, &["orders:read"]).await?;
     let writable = token_for(&app, &taylor, &["orders:update"]).await?;
 
-    // Token with scope and matching owner succeeds; missing scope or wrong owner fails...
     app.post(format!("/api/orders/{}", taylor.id))
         .token(&writable)
         .await
@@ -1014,7 +1010,6 @@ async fn user_token_can_works_in_policies_for_tokens_sessions_and_tests() -> lar
         .await
         .assert_forbidden();
 
-    // Browser session passes user.token_can(..) while still enforcing ownership...
     let session = log_in_on_the_web(&app, &taylor).await;
     app.post(format!("/api/orders/{}", taylor.id))
         .with_cookies_from(&session)
@@ -1025,7 +1020,6 @@ async fn user_token_can_works_in_policies_for_tokens_sessions_and_tests() -> lar
         .await
         .assert_forbidden();
 
-    // Test acting_as with_scopes respects user.token_can(..)...
     app.post(format!("/api/orders/{}", taylor.id))
         .acting_as(&taylor)
         .with_scopes(["orders:read"])

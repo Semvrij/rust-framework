@@ -244,11 +244,12 @@ impl PendingMail {
     fn take_locale(&mut self) -> Option<String> {
         self.locale.take().or_else(|| {
             let (first, others) = self.envelope.to.split_first()?;
+            let locale = first.locale()?;
 
             others
                 .iter()
-                .all(|address| address.locale() == first.locale())
-                .then(|| first.locale().map(ToOwned::to_owned))?
+                .all(|address| address.locale() == Some(locale))
+                .then(|| locale.to_owned())
         })
     }
 

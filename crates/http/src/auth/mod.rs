@@ -27,7 +27,8 @@ use serde::de::DeserializeOwned;
 #[doc(hidden)]
 pub use self::bearer::{BearerTokens, IssuedToken, TokenResource, parse_id};
 pub use self::guard::{
-    Auth, Authenticated, PendingAttempt, PendingLogin, PendingTwoFactor, TwoFactor, TwoFactorRequired,
+    Auth, Authenticated, InvalidCredentials, PendingAttempt, PendingLogin, PendingTwoFactor, TwoFactor,
+    TwoFactorRequired,
 };
 #[doc(hidden)]
 pub use self::guard::{AuthCache, RequestUser, pending_two_factor_code};
@@ -818,6 +819,10 @@ impl fmt::Debug for Registry {
 pub(crate) const SESSION_KEY: &str = "_auth.web";
 
 impl Registry {
+    async fn of(request: &Request) -> Result<Arc<Self>> {
+        services(&request.parts().extensions)?.resolve::<Self>().await
+    }
+
     fn find<U: Authenticatable>(&self) -> Option<Arc<guard::Definition<U>>> {
         let guard = Arc::clone(self.guard.as_ref()?);
 
@@ -833,9 +838,9 @@ impl Registry {
         self.find().ok_or_else(no_session_guard::<U>)
     }
 
-    fn guard(&self) -> Result<&Arc<dyn ErasedGuard>> {
+    fn guard(&self) -> Result<&dyn ErasedGuard> {
         self.guard
-            .as_ref()
+            .as_deref()
             .ok_or_else(|| crate::error::fail("there's no session guard: register one with `with_auth`"))
     }
 
@@ -921,12 +926,20 @@ impl Registry {
         tokens::challenge(error, parameter, scopes)
     }
 
-    fn request_guard(&self, request: &Request) -> Option<&Arc<dyn ErasedGuard>> {
-        if self.accepts_tokens(request.parts()) {
-            return self.guard.as_ref();
+    fn guard_for_request(&self, request: &Request) -> Option<&dyn ErasedGuard> {
+        if !self.accepts_tokens(request.parts()) {
+            request.extension::<crate::session::Session>()?;
         }
-        request.extension::<crate::session::Session>()?;
-        self.guard.as_ref()
+
+        self.guard.as_deref()
+    }
+
+    fn guard_for_validation(&self, request: &Request) -> Result<Option<&dyn ErasedGuard>> {
+        if request.extension::<ErasedGuestUser>().is_some() {
+            return Ok(self.guard_for_request(request));
+        }
+
+        self.guard().map(Some)
     }
 }
 
@@ -939,7 +952,7 @@ impl Identify for Registry {
             if let Some(user) = request.extension::<ErasedRequestUser>() {
                 return Ok(Some(format!("{}:{}", user.user_type, user.id)));
             }
-            let Some(guard) = self.request_guard(request) else {
+            let Some(guard) = self.guard_for_request(request) else {
                 return Ok(None);
             };
 
@@ -957,14 +970,11 @@ impl Identify for Registry {
                     None => false,
                 });
             }
-            if let Some(guard) = self.request_guard(request) {
-                return guard.check_password(request, password).await;
-            }
-            if request.extension::<ErasedGuestUser>().is_some() {
-                return Ok(false);
-            }
 
-            self.guard()?.check_password(request, password).await
+            match self.guard_for_validation(request)? {
+                Some(guard) => guard.check_password(request, password).await,
+                None => Ok(false),
+            }
         })
     }
 }
@@ -1029,7 +1039,7 @@ pub(crate) trait ErasedGuard: Any + Send + Sync {
 /// authenticated user fails.
 #[cfg(feature = "database")]
 pub async fn user_id(request: &Request) -> Result<Option<(serde_json::Value, &'static str)>> {
-    let registry = services(&request.parts().extensions)?.resolve::<Registry>().await?;
+    let registry = Registry::of(request).await?;
 
     if let Some(user) = request.extension::<ErasedRequestUser>() {
         let column = match &registry.guard {
@@ -1039,14 +1049,10 @@ pub async fn user_id(request: &Request) -> Result<Option<(serde_json::Value, &'s
 
         return Ok(Some((user.id.clone(), column)));
     }
-    if let Some(guard) = registry.request_guard(request) {
-        return Ok(guard.user_id(request).await?.map(|id| (id, guard.id_column())));
-    }
-    if request.extension::<ErasedGuestUser>().is_some() {
-        return Ok(None);
-    }
 
-    let guard = registry.guard()?;
+    let Some(guard) = registry.guard_for_validation(request)? else {
+        return Ok(None);
+    };
 
     Ok(guard.user_id(request).await?.map(|id| (id, guard.id_column())))
 }

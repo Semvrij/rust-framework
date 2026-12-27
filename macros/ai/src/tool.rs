@@ -277,7 +277,7 @@ pub(crate) fn expand(args: ToolArgs, mut func: ItemFn) -> syn::Result<TokenStrea
                                 ::std::option::Option::None
                             }
                             ::std::option::Option::Some(value) => {
-                                let parsed: #inner_ty = ::serde_json::from_value(value.clone()).map_err(|error| {
+                                let parsed: #inner_ty = ::laravel::ai::__from_value(value).map_err(|error| {
                                     ::laravel::ai::__invalid_tool_input(#tool_name, #json_name, &error)
                                 })?;
                                 ::std::option::Option::Some(parsed)
@@ -288,7 +288,7 @@ pub(crate) fn expand(args: ToolArgs, mut func: ItemFn) -> syn::Result<TokenStrea
                     quote! {
                         let #local: #ty = match __input.get(#json_name) {
                             ::std::option::Option::Some(value) => {
-                                ::serde_json::from_value(value.clone()).map_err(|error| {
+                                ::laravel::ai::__from_value(value).map_err(|error| {
                                     ::laravel::ai::__invalid_tool_input(#tool_name, #json_name, &error)
                                 })?
                             }

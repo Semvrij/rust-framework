@@ -60,9 +60,14 @@ impl MailFake {
     ///
     /// Each [`SentEmail`] holds its mailable.
     pub fn sent<M: Mailable>(&self) -> Vec<SentEmail<M>> {
-        self.records::<M>()
-            .filter_map(|(mailable, email, delivery)| match delivery {
-                Delivery::Sent => Some(SentEmail { mailable, email }),
+        self.recording
+            .records()
+            .iter()
+            .filter_map(|record| match record.delivery {
+                Delivery::Sent => Some(SentEmail {
+                    mailable: record.mailable.downcast()?,
+                    email: record.email.clone(),
+                }),
                 Delivery::Queued { .. } => None,
             })
             .collect()
@@ -72,20 +77,22 @@ impl MailFake {
     ///
     /// Each [`QueuedEmail`] holds its mailable and the queue it went to.
     pub fn queued<M: Mailable>(&self) -> Vec<QueuedEmail<M>> {
-        self.records::<M>()
-            .filter_map(|(mailable, email, delivery)| match delivery {
+        self.recording
+            .records()
+            .iter()
+            .filter_map(|record| match &record.delivery {
                 Delivery::Queued {
                     connection,
                     queue,
                     delay,
                     retries,
                 } => Some(QueuedEmail {
-                    mailable,
-                    email,
-                    connection,
-                    queue,
-                    delay,
-                    retries,
+                    mailable: record.mailable.downcast()?,
+                    email: record.email.clone(),
+                    connection: connection.clone(),
+                    queue: queue.clone(),
+                    delay: *delay,
+                    retries: retries.clone(),
                 }),
                 Delivery::Sent => None,
             })
@@ -221,20 +228,6 @@ impl MailFake {
         let recorded = self.recorded();
         assert!(recorded.is_empty(), "unexpected email was recorded: {recorded:?}");
         self
-    }
-
-    fn records<M: Mailable>(&self) -> std::vec::IntoIter<(Arc<M>, Email, Delivery)> {
-        let matching: Vec<(Arc<M>, Email, Delivery)> = self
-            .recording
-            .records()
-            .iter()
-            .filter_map(|record| {
-                let mailable = Arc::clone(&record.mailable.value).downcast::<M>().ok()?;
-                Some((mailable, record.email.clone(), record.delivery.clone()))
-            })
-            .collect();
-
-        matching.into_iter()
     }
 
     #[track_caller]
@@ -416,7 +409,7 @@ impl<M> Deref for QueuedEmail<M> {
 }
 
 /// How the fake recorded an email: sent, or queued with its delivery job's placement and retries.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) enum Delivery {
     Sent,
     Queued {
@@ -458,6 +451,10 @@ impl Built {
     /// The mailable's type name.
     pub(crate) const fn name(&self) -> &'static str {
         self.name
+    }
+
+    fn downcast<M: Mailable>(&self) -> Option<Arc<M>> {
+        Arc::clone(&self.value).downcast().ok()
     }
 
     /// The mailable, when it's an `M`.

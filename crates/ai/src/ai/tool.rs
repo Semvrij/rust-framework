@@ -105,6 +105,13 @@ impl ToolOutput {
                 .join("\n"),
         }
     }
+
+    pub(crate) fn has_attachments(&self) -> bool {
+        matches!(
+            self,
+            Self::Content(parts) if parts.iter().any(|part| matches!(part, ContentPart::Attachment(_)))
+        )
+    }
 }
 
 impl From<String> for ToolOutput {
@@ -844,6 +851,55 @@ impl<A: ?Sized> Tool<A> {
     }
 }
 
+impl<A: Send + Sync + 'static> Tool<A> {
+    pub(crate) fn map_agent<B: ?Sized + 'static>(self, convert: impl Fn(&B) -> A + Send + Sync + 'static) -> Tool<B> {
+        let convert = Arc::new(convert);
+        match self.kind {
+            ToolKind::Function {
+                name,
+                description,
+                parameters,
+                strict,
+                sequential,
+                handler,
+                input_validator,
+                approval,
+            } => {
+                let handler = handler.map(|handler| -> ToolHandler<B> {
+                    let convert = Arc::clone(&convert);
+                    Arc::new(move |agent: &B, ctx, input| {
+                        let mapped = convert(agent);
+                        let handler = Arc::clone(&handler);
+                        Box::pin(async move { handler(&mapped, ctx, input).await })
+                    })
+                });
+                let approval = approval.map(|check| -> ApprovalChecker<B> {
+                    let convert = Arc::clone(&convert);
+                    Arc::new(move |agent: &B, args| {
+                        let mapped = convert(agent);
+                        check(&mapped, args)
+                    })
+                });
+                Tool {
+                    kind: ToolKind::Function {
+                        name,
+                        description,
+                        parameters,
+                        strict,
+                        sequential,
+                        handler,
+                        input_validator,
+                        approval,
+                    },
+                }
+            }
+            ToolKind::Provider(provider) => Tool {
+                kind: ToolKind::Provider(provider),
+            },
+        }
+    }
+}
+
 /// Reject arguments that aren't valid JSON, which providers pass through as the raw string.
 fn reject_unparsed_input(tool: &str, input: &Value) -> Result<()> {
     if input.as_str().is_some_and(|raw| !raw.trim().is_empty()) {
@@ -936,6 +992,21 @@ impl<A: ?Sized> Tools<A> {
     #[must_use]
     pub fn definitions(&self) -> Vec<ToolDefinition> {
         self.items.iter().map(Tool::definition).collect()
+    }
+}
+
+impl<A: Send + Sync + 'static> Tools<A> {
+    pub(crate) fn map_agent<B: ?Sized + 'static>(
+        self,
+        convert: impl Fn(&B) -> A + Clone + Send + Sync + 'static,
+    ) -> Tools<B> {
+        Tools {
+            items: self
+                .items
+                .into_iter()
+                .map(|tool| tool.map_agent(convert.clone()))
+                .collect(),
+        }
     }
 }
 

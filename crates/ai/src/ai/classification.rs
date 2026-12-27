@@ -25,7 +25,6 @@ use super::message::{Attachment, Usage};
 use super::provider::{IntoProvider, ProviderTarget, Registry};
 use super::step::ProviderOptions;
 use crate::clock::exact_duration;
-use crate::context::Context;
 use crate::{Error, Result};
 
 /// Input state evaluated by a classification model: plain text, structured JSON, or multimodal
@@ -1492,7 +1491,7 @@ async fn execute_classification(
     let primary = &targets[0];
     let question_count = pending.questions.len();
 
-    dispatch_event(events::Classifying {
+    events::dispatch(events::Classifying {
         invocation_id: invocation_id.clone(),
         provider: primary.provider_name.clone(),
         model: primary.model.clone(),
@@ -1571,7 +1570,7 @@ async fn execute_classification(
     let response = match result {
         Ok(response) => response,
         Err(error) => {
-            dispatch_event(events::ClassificationFailed {
+            events::dispatch(events::ClassificationFailed {
                 invocation_id,
                 provider: attempted.provider_name.clone(),
                 model: attempted.model.clone(),
@@ -1586,7 +1585,7 @@ async fn execute_classification(
         }
     };
 
-    dispatch_event(events::Classified {
+    events::dispatch(events::Classified {
         invocation_id,
         provider: response.provider.clone(),
         model: response.model.clone(),
@@ -1596,10 +1595,4 @@ async fn execute_classification(
     .await;
 
     Ok(response)
-}
-
-async fn dispatch_event<E: Send + Sync + 'static>(event: E) {
-    if Context::current().is_some() {
-        let _ = crate::event::dispatch(event).await;
-    }
 }

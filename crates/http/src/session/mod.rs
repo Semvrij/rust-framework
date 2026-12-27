@@ -378,7 +378,15 @@ impl Store {
     }
 
     fn put(&mut self, key: &str, value: Value) {
-        insert(&mut self.attributes, key, value);
+        let mut segments = key.split('.');
+        let first = segments.next().unwrap_or_default();
+        let mut slot = self.attributes.entry(first).or_insert(Value::Null);
+
+        for segment in segments {
+            slot = child(slot, segment);
+        }
+
+        *slot = value;
     }
 
     fn remove(&mut self, key: &str) {
@@ -439,18 +447,6 @@ fn push_unique(keys: &mut Vec<String>, key: &str) {
     if !keys.iter().any(|existing| existing == key) {
         keys.push(key.to_owned());
     }
-}
-
-fn insert(attributes: &mut Map<String, Value>, key: &str, value: Value) {
-    let mut segments = key.split('.');
-    let first = segments.next().unwrap_or_default();
-    let mut slot = attributes.entry(first).or_insert(Value::Null);
-
-    for segment in segments {
-        slot = child(slot, segment);
-    }
-
-    *slot = value;
 }
 
 /// The place that a path segment names inside a value, created when it's missing. A list keeps

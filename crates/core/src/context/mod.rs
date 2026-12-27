@@ -439,26 +439,23 @@ impl RequestState {
 
     /// The input the request's form was validated from, which a failed validation flashes.
     pub fn form_input(&self) -> Option<FormMap> {
-        let input = self
-            .cold
-            .get()?
-            .input
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()?;
+        let input = self.form_providers()?;
         Some((input.make)())
     }
 
     /// The request's submitted `_form` field, read without converting the whole body to JSON.
     pub fn submitted_form(&self) -> Option<String> {
-        let input = self
-            .cold
+        let input = self.form_providers()?;
+        (input.submitted_form)()
+    }
+
+    fn form_providers(&self) -> Option<Arc<FormInput>> {
+        self.cold
             .get()?
             .input
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone()?;
-        (input.submitted_form)()
+            .clone()
     }
 
     /// Register lazy providers for the request's submitted `_form` name and flashable form input.
@@ -489,6 +486,24 @@ impl RequestState {
 }
 
 impl Context {
+    fn from_parts(app: Arc<App>, request: Option<RequestState>, finish: Finish) -> Self {
+        Self {
+            state: Arc::new(State {
+                app,
+                cold: OnceLock::new(),
+                request,
+                finish,
+            }),
+            finish: None,
+            building: None,
+            locale: None,
+            #[cfg(feature = "database")]
+            transaction: None,
+            #[cfg(feature = "database")]
+            database_defaults: crate::db::defaults::Defaults::default(),
+        }
+    }
+
     /// The context a factory runs in. A transient belongs to the one resolution that builds it, so
     /// it runs in the resolving context, such as a request. A singleton outlives that context, so
     /// it runs in one of its own.
@@ -773,39 +788,11 @@ pub trait Internals: Sized {
 
 impl Internals for Context {
     fn new(app: Arc<App>, request: Option<RequestState>) -> Self {
-        Self {
-            state: Arc::new(State {
-                app,
-                cold: OnceLock::new(),
-                request,
-                finish: Finish::open(),
-            }),
-            finish: None,
-            building: None,
-            locale: None,
-            #[cfg(feature = "database")]
-            transaction: None,
-            #[cfg(feature = "database")]
-            database_defaults: crate::db::defaults::Defaults::default(),
-        }
+        Self::from_parts(app, request, Finish::open())
     }
 
     fn unowned(app: Arc<App>) -> Self {
-        Self {
-            state: Arc::new(State {
-                app,
-                cold: OnceLock::new(),
-                request: None,
-                finish: Finish::unowned(),
-            }),
-            finish: None,
-            building: None,
-            locale: None,
-            #[cfg(feature = "database")]
-            transaction: None,
-            #[cfg(feature = "database")]
-            database_defaults: crate::db::defaults::Defaults::default(),
-        }
+        Self::from_parts(app, None, Finish::unowned())
     }
 
     fn with_own_finish(mut self) -> Self {

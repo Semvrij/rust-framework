@@ -20,23 +20,20 @@ impl MiddlewareConfig {
     /// remember cookie run the `web` group's cookie, session, and CSRF middleware first.
     /// Requests with an `Authorization` header or `Sec-Fetch-Site: cross-site` stay stateless.
     pub fn stateful_api(&mut self) -> &mut Self {
-        self.stateful_api = true;
+        self.stateful_api = Some(vec![
+            TypeId::of::<EncryptCookies>(),
+            TypeId::of::<StartSession>(),
+            TypeId::of::<PreventRequestForgery>(),
+        ]);
         self
     }
 
     pub(crate) fn api_group(&self, excluded: &[TypeId]) -> MiddlewareGroup {
         let mut group = self.api.without(excluded);
-        if self.stateful_api {
-            let chain = self
-                .web
-                .route_chain(&[
-                    TypeId::of::<EncryptCookies>(),
-                    TypeId::of::<StartSession>(),
-                    TypeId::of::<PreventRequestForgery>(),
-                ])
-                .expect(
-                    "`stateful_api()` needs EncryptCookies, StartSession, and PreventRequestForgery in the `web` group",
-                );
+        if let Some(middleware) = &self.stateful_api {
+            let chain = self.web.route_chain(middleware).expect(
+                "`stateful_api()` needs EncryptCookies, StartSession, and PreventRequestForgery in the `web` group",
+            );
             group.prepend(StatefulApi(chain));
         }
         group
@@ -102,7 +99,7 @@ pub struct Authenticate;
 
 impl Middleware for Authenticate {
     async fn handle(&self, request: Request, next: Next) -> Result<Response> {
-        let registry = registry(&request).await?;
+        let registry = Registry::of(&request).await?;
 
         if registry.guard()?.authenticated(&request).await? {
             return Ok(next.run(request).await);
@@ -459,34 +456,36 @@ impl<G: RequestGuard> Middleware for AuthenticateVia<G> {
                     std::any::type_name::<G>(),
                 )));
             }
-            registry(&request).await?.definition::<G::User>()?;
+            Registry::of(&request).await?.definition::<G::User>()?;
         }
 
-        if !request
+        if request
             .extension::<RequestUser<G::User>>()
             .is_some_and(|user| user.acting_as)
         {
-            request.extensions_mut().remove::<super::Scopes>();
+            return Ok(next.run(request).await);
+        }
 
-            match self.authenticate(&mut request).await? {
-                Some(user) => {
-                    forget_cached::<G::User>(&request);
-                    RequestUser::insert(request.extensions_mut(), user);
-                }
-                None if self.session => {
-                    if RequestUser::<G::User>::clear(request.extensions_mut()) {
-                        forget_cached::<G::User>(&request);
-                    }
-                    if !self.optional && !Auth::<G::User>::of(request.parts()).await?.check().await? {
-                        return Err(unauthenticated());
-                    }
-                }
-                None if self.optional => {
-                    RequestUser::<G::User>::mark_guest(request.extensions_mut());
-                    forget_cached::<G::User>(&request);
-                }
-                None => return Err(unauthenticated()),
+        request.extensions_mut().remove::<super::Scopes>();
+
+        match self.authenticate(&mut request).await? {
+            Some(user) => {
+                forget_cached::<G::User>(&request);
+                RequestUser::insert(request.extensions_mut(), user);
             }
+            None if self.session => {
+                if RequestUser::<G::User>::clear(request.extensions_mut()) {
+                    forget_cached::<G::User>(&request);
+                }
+                if !self.optional && !Auth::<G::User>::of(request.parts()).await?.check().await? {
+                    return Err(unauthenticated());
+                }
+            }
+            None if self.optional => {
+                RequestUser::<G::User>::mark_guest(request.extensions_mut());
+                forget_cached::<G::User>(&request);
+            }
+            None => return Err(unauthenticated()),
         }
 
         Ok(next.run(request).await)
@@ -507,7 +506,7 @@ pub struct RedirectIfAuthenticated;
 
 impl Middleware for RedirectIfAuthenticated {
     async fn handle(&self, request: Request, next: Next) -> Result<Response> {
-        let registry = registry(&request).await?;
+        let registry = Registry::of(&request).await?;
 
         if !registry.guard()?.authenticated(&request).await? {
             return Ok(next.run(request).await);
@@ -545,7 +544,7 @@ pub struct RequireVerifiedEmail;
 
 impl Middleware for RequireVerifiedEmail {
     async fn handle(&self, request: Request, next: Next) -> Result<Response> {
-        let registry = registry(&request).await?;
+        let registry = Registry::of(&request).await?;
         let custom_guard = request
             .extension::<super::ErasedRequestUser>()
             .is_some_and(|user| !user.acting_as);
@@ -567,12 +566,6 @@ impl Middleware for RequireVerifiedEmail {
 
         Ok(Response::new(Redirect::to(route_to(notice.handler, ())?)))
     }
-}
-
-async fn registry(request: &Request) -> Result<Arc<Registry>> {
-    super::services(&request.parts().extensions)?
-        .resolve::<Registry>()
-        .await
 }
 
 /// Requires a recent password confirmation before a sensitive action. By default, a
@@ -622,7 +615,7 @@ impl RequirePassword {
 
 impl Middleware for RequirePassword {
     async fn handle(&self, request: Request, next: Next) -> Result<Response> {
-        let registry = registry(&request).await?;
+        let registry = Registry::of(&request).await?;
         if !registry.guard()?.authenticated(&request).await? {
             return Err(reject_guest(request.parts()));
         }

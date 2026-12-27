@@ -53,7 +53,7 @@ pub use laravel_ai::ai::tables;
 #[doc(hidden)]
 pub use laravel_ai::ai::{
     __IntoApproval, __IntoToolOutputResultDirect, __IntoToolOutputResultSerialize, __IntoToolOutputValueDirect,
-    __IntoToolOutputValueSerialize, __ToolFactory, __invalid_tool_input, __invalid_tool_validation,
+    __IntoToolOutputValueSerialize, __ToolFactory, __from_value, __invalid_tool_input, __invalid_tool_validation,
     __missing_tool_input, __validate_constraints,
 };
 #[doc(inline)]

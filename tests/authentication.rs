@@ -171,20 +171,20 @@ async fn send_reset_link_while_mail_is_down(
 
 /// Shows the token and the email from a reset link, as a reset form would fill them in.
 #[auth::page(reset_password)]
-async fn show_reset_password(Params(token): Params<String>, request: Request) -> String {
+async fn show_reset_password(
+    passwords: Passwords<User>,
+    Params(token): Params<String>,
+    request: Request,
+) -> laravel::Result<String> {
     #[laravel::query]
     struct Email {
         #[default]
         email: String,
     }
-    format!(
-        "{token} {}",
-        request
-            .query::<Email>()
-            .await
-            .map(|query| query.email)
-            .unwrap_or_default()
-    )
+    let email = request.query::<Email>().await?.email;
+    passwords.validate(&email, &token).await?;
+
+    Ok(format!("{token} {email}"))
 }
 
 async fn reset_password(passwords: Passwords<User>, Valid(form): Valid<ResetPassword>) -> laravel::Result<Redirect> {
@@ -944,7 +944,6 @@ async fn via_remember_reports_whether_the_remember_cookie_authenticated_this_req
     users.add("taylor@example.com", Some(password));
     let taylor = users.get("taylor@example.com");
 
-    // Guests, acting_as, and request guards are never authenticated via a remember cookie.
     app.get("/via-remember").await.assert_ok().assert_see("false:guest");
     app.get("/via-remember")
         .acting_as(&taylor)
@@ -957,7 +956,6 @@ async fn via_remember_reports_whether_the_remember_cookie_authenticated_this_req
         .assert_ok()
         .assert_see("false:taylor@example.com");
 
-    // Logging in with `remember(true)` sets the cookie, but this request logged in directly.
     let logged_in = app
         .post("/via-remember/login")
         .form(json!({ "email": "taylor@example.com", "password": "secret-password", "remember": true }))
@@ -965,18 +963,16 @@ async fn via_remember_reports_whether_the_remember_cookie_authenticated_this_req
     logged_in.assert_ok().assert_see("false->false");
     let remember = logged_in.cookie("remember_web").expect("a remember cookie");
 
-    // A request carrying both the active session and the remember cookie loads from the session.
+    // The session takes precedence when the browser sends both cookies...
     app.get("/via-remember")
         .with_cookies_from(&logged_in)
         .await
         .assert_ok()
         .assert_see("false:taylor@example.com");
 
-    // A request with only the remember cookie authenticates via the cookie and starts a session.
     let remembered = app.get("/via-remember").cookie("remember_web", &remember).await;
     remembered.assert_ok().assert_see("true:taylor@example.com");
 
-    // The follow-up request uses that new session, even when the remember cookie is still sent.
     app.get("/via-remember")
         .with_cookies_from(&remembered)
         .cookie("remember_web", &remember)
@@ -984,7 +980,6 @@ async fn via_remember_reports_whether_the_remember_cookie_authenticated_this_req
         .assert_ok()
         .assert_see("false:taylor@example.com");
 
-    // Logging in or logging out on a remembered request clears `via_remember`.
     app.post("/via-remember/login")
         .cookie("remember_web", &remember)
         .form(json!({ "email": "taylor@example.com", "password": "secret-password", "remember": true }))
@@ -1719,8 +1714,10 @@ impl Dispatched {
 }
 
 /// Checks the credentials without logging the user in.
-async fn validate_credentials(auth: Auth<User>, Valid(form): Valid<Login>) -> laravel::Result<String> {
-    Ok(auth.validate(&form.email, &form.password).await?.is_some().to_string())
+async fn validate_credentials(auth: Auth<User>, Valid(form): Valid<Login>) -> laravel::Result<NoContent> {
+    auth.validate(&form.email, &form.password).await?;
+
+    Ok(NoContent)
 }
 
 /// Logs Taylor in inside a database transaction, noting when the transaction is about to commit.
@@ -1833,8 +1830,8 @@ async fn password_checks_share_the_default_limit_with_login_attempts() {
         app.post("/validate")
             .json(json!({ "email": "taylor@example.com", "password": "wrong-password" }))
             .await
-            .assert_ok()
-            .assert_see("false");
+            .assert_status(422)
+            .assert_invalid(&["email"]);
     }
     log_in(&app, &password, false)
         .await
@@ -1961,15 +1958,14 @@ async fn validation_dispatches_only_credentials_validated() {
     app.post("/validate")
         .form(json!({ "email": "taylor@example.com", "password": "secret-password" }))
         .await
-        .assert_ok()
-        .assert_see("true");
+        .assert_no_content();
     assert_eq!(dispatched.take(), ["validated 1"]);
 
     app.post("/validate")
         .form(json!({ "email": "taylor@example.com", "password": "wrong-password" }))
         .await
-        .assert_ok()
-        .assert_see("false");
+        .assert_redirect()
+        .assert_invalid_messages(&[("email", "These credentials do not match our records.")]);
     assert!(dispatched.take().is_empty());
 }
 
@@ -2229,6 +2225,13 @@ async fn reset_links_reset_the_password_once() {
     let (token, email) = reset_link(&app, "taylor@example.com").await.expect("a link is sent");
     assert_eq!(email, "taylor@example.com");
     fake.assert_nothing_dispatched();
+
+    app.get("/reset-password/wrong?email=taylor@example.com")
+        .header("accept", "application/json")
+        .await
+        .assert_status(422)
+        .assert_error::<auth::InvalidResetToken>()
+        .assert_invalid_messages(&[("email", INVALID_TOKEN)]);
 
     let response = reset(&app, &token, &email, "new-password").await;
     response.assert_redirect_to("http://localhost/login");
@@ -3003,7 +3006,6 @@ async fn request_guard_or_session_accepts_bearer_tokens_or_sessions_and_rejects_
         .assert_ok()
         .assert_see("Hello, taylor@example.com");
 
-    // Bearer token takes precedence over the session when both are present.
     app.get("/hybrid")
         .with_cookies_from(&session)
         .header("authorization", "Bearer abigail@example.com")
@@ -3011,7 +3013,6 @@ async fn request_guard_or_session_accepts_bearer_tokens_or_sessions_and_rejects_
         .assert_ok()
         .assert_see("Hello, abigail@example.com");
 
-    // An unknown bearer token falls back to the active browser session.
     app.get("/hybrid")
         .with_cookies_from(&session)
         .header("authorization", "Bearer nobody@example.com")
@@ -3043,7 +3044,6 @@ async fn or_session_fails_when_the_request_guard_authenticates_a_different_user_
         .create();
     users.add("taylor@example.com", None);
 
-    // A logged-in `User` session must never bypass a `Member` request guard's `.or_session()`.
     let session = app.post("/sessions/taylor@example.com").await;
     app.get("/member-only")
         .with_cookies_from(&session)
@@ -3118,7 +3118,6 @@ async fn request_guard_chains_fallbacks_with_or_and_optional() {
         "{debug}"
     );
 
-    // `.or()` tries guards in order and skips later guards once an earlier guard succeeds.
     app.get("/api/or").await.assert_unauthorized();
     header_calls.store(0, Ordering::SeqCst);
     app.get("/api/or")
@@ -3136,7 +3135,6 @@ async fn request_guard_chains_fallbacks_with_or_and_optional() {
         .assert_see("Hello, abigail@example.com");
     assert_eq!(header_calls.load(Ordering::SeqCst), 1);
 
-    // `acting_as` skips the entire guard chain.
     header_calls.store(0, Ordering::SeqCst);
     app.get("/api/or")
         .acting_as(&taylor)
@@ -3159,7 +3157,6 @@ async fn request_guard_chains_fallbacks_with_or_and_optional() {
         .assert_ok()
         .assert_see("user:abigail@example.com");
 
-    // `.or().or_session()` accepts either request guard or the browser session.
     let session = app.post("/sessions/taylor@example.com").await;
     app.get("/web-or-session").await.assert_redirect_to("/login");
     app.get("/web-or-session")
@@ -3253,8 +3250,7 @@ async fn optional_request_guard_keeps_session_isolated_unless_or_session_is_chai
 
     let session = app.post("/sessions/taylor@example.com").await;
 
-    // Without `.or_session()`, `.optional()` ignores the browser session cookie even on `web` routes
-    // and invalidates any session user cached by earlier middleware.
+    // WarmUserCache already loaded the session user, but the optional guard must ignore it...
     app.get("/token-only")
         .with_cookies_from(&session)
         .await
@@ -3276,7 +3272,6 @@ async fn optional_request_guard_keeps_session_isolated_unless_or_session_is_chai
         .assert_ok()
         .assert_see("user:abigail@example.com");
 
-    // `.or_session().optional()` and `.optional().or_session()` are equivalent: token -> session -> guest.
     for path in ["/hybrid-optional-a", "/hybrid-optional-b", "/group-public"] {
         app.get(path).await.assert_ok().assert_see("guest");
         app.get(path)
@@ -3292,8 +3287,6 @@ async fn optional_request_guard_keeps_session_isolated_unless_or_session_is_chai
             .assert_see("user:abigail@example.com");
     }
 
-    // Adding `Authenticate` inside an `.or_session().optional()` group rejects guests while allowing
-    // both tokens and sessions.
     app.get("/group-private").await.assert_redirect_to("/login");
     app.get("/group-private")
         .with_cookies_from(&session)
@@ -3327,7 +3320,6 @@ async fn optional_request_guard_works_without_a_session_guard_and_integrates_wit
 
     let users = Arc::new(Users::default());
     let shared = Arc::clone(&users);
-    // Intentionally omit `with_auth`: pure API application with no session guard.
     let app = Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_services(move |app| {
@@ -3361,7 +3353,6 @@ async fn optional_request_guard_works_without_a_session_guard_and_integrates_wit
     let password = app.scope(async || hash::make("secret-password").await).await.unwrap();
     users.add("taylor@example.com", Some(password));
 
-    // Auth<User>, Option<Authenticated<User>>, Authenticated<User>, and request.authenticated() all work without a session guard...
     app.get("/api/optional").await.assert_ok().assert_see("guest");
     app.get("/api/optional")
         .header("authorization", "Bearer taylor@example.com")
@@ -3390,7 +3381,6 @@ async fn optional_request_guard_works_without_a_session_guard_and_integrates_wit
         .assert_ok()
         .assert_see("true");
 
-    // Validation rules treat stateless optional guests cleanly, while unconfigured routes still fail with 500...
     app.post("/api/unprotected-password")
         .json(json!({ "current_password": "secret-password", "password": "new-password" }))
         .await
@@ -3417,13 +3407,11 @@ async fn optional_request_guard_works_without_a_session_guard_and_integrates_wit
         .assert_ok()
         .assert_see("widget");
 
-    // Session-only methods fail cleanly for optional guests as well.
     app.post("/api/logout")
         .await
         .assert_internal_server_error()
         .assert_see("needs a session guard");
 
-    // Throttling keys guests by IP and authenticated callers by user ID.
     app.get("/api/limited").await.assert_ok().assert_see("guest");
     app.get("/api/limited").await.assert_status(429);
     app.get("/api/limited")
@@ -3463,20 +3451,19 @@ async fn validate_works_on_stateless_routes() {
     app.post("/api/validate")
         .json(json!({ "email": "taylor@example.com", "password": &secret }))
         .await
-        .assert_ok()
-        .assert_see("true");
+        .assert_no_content();
     app.post("/api/validate")
         .json(json!({ "email": "taylor@example.com", "password": "wrong-password" }))
         .await
-        .assert_ok()
-        .assert_see("false");
+        .assert_status(422)
+        .assert_error::<auth::InvalidCredentials>()
+        .assert_invalid_messages(&[("email", "These credentials do not match our records.")]);
 
     app.post("/api/guarded-validate")
         .header("authorization", "Bearer taylor@example.com")
         .json(json!({ "email": "taylor@example.com", "password": &secret }))
         .await
-        .assert_ok()
-        .assert_see("true");
+        .assert_no_content();
 
     app.get("/api/user")
         .await

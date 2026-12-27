@@ -554,20 +554,11 @@ impl MySqlRow {
             .collect()
     }
 
-    pub(crate) fn column_index(&self, name: &str) -> Result<usize, DatabaseError> {
-        let cols = self.0.columns_ref();
-        if let Some(pos) = cols.iter().position(|c| c.name_ref() == name.as_bytes()) {
-            return Ok(pos);
-        }
-        Err(DatabaseError::ColumnNotFound(name.to_owned()))
-    }
-
-    pub(crate) fn check_position(&self, index: usize) -> Result<usize, DatabaseError> {
-        if index < self.0.len() {
-            Ok(index)
-        } else {
-            Err(DatabaseError::ColumnNotFound(index.to_string()))
-        }
+    pub(crate) fn column_index(&self, name: &str) -> Option<usize> {
+        self.0
+            .columns_ref()
+            .iter()
+            .position(|column| column.name_ref() == name.as_bytes())
     }
 
     pub(crate) fn is_null(&self, index: usize) -> Result<bool, DatabaseError> {

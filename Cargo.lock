@@ -2472,7 +2472,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust"
-version = "0.5.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -2549,6 +2549,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "tokio-rustls",
  "tower",
  "tracing",
  "tracing-appender",
@@ -2562,7 +2563,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-ai"
-version = "0.5.0"
+version = "0.7.0"
 dependencies = [
  "base64 0.23.1",
  "futures-util",
@@ -2592,7 +2593,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-ai-macros"
-version = "0.5.0"
+version = "0.7.0"
 dependencies = [
  "laravel-rust-macro-support",
  "proc-macro2",
@@ -2602,7 +2603,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-cache"
-version = "0.5.0"
+version = "0.7.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -2630,7 +2631,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-client"
-version = "0.5.0"
+version = "0.7.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -2663,7 +2664,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-console"
-version = "0.5.0"
+version = "0.7.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -2696,7 +2697,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-core"
-version = "0.5.0"
+version = "0.7.0"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -2756,7 +2757,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-database"
-version = "0.5.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -2803,7 +2804,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-database-macros"
-version = "0.5.0"
+version = "0.7.0"
 dependencies = [
  "laravel-rust-macro-support",
  "proc-macro2",
@@ -2813,7 +2814,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-events"
-version = "0.5.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2843,7 +2844,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-feature"
-version = "0.5.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2871,7 +2872,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-http"
-version = "0.5.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -2941,7 +2942,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-http-macros"
-version = "0.5.0"
+version = "0.7.0"
 dependencies = [
  "laravel-rust-macro-support",
  "proc-macro2",
@@ -2951,7 +2952,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-inflector"
-version = "0.5.0"
+version = "0.7.0"
 dependencies = [
  "regex",
  "rstest",
@@ -2959,7 +2960,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-macro-support"
-version = "0.5.0"
+version = "0.7.0"
 dependencies = [
  "laravel-rust-macro-support",
  "proc-macro2",
@@ -2969,7 +2970,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-macros"
-version = "0.5.0"
+version = "0.7.0"
 dependencies = [
  "laravel-rust-macro-support",
  "proc-macro2",
@@ -2979,7 +2980,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-mcp"
-version = "0.5.0"
+version = "0.7.0"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -3005,7 +3006,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-mcp-macros"
-version = "0.5.0"
+version = "0.7.0"
 dependencies = [
  "laravel-rust-macro-support",
  "proc-macro2",
@@ -3015,7 +3016,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-model-macros"
-version = "0.5.0"
+version = "0.7.0"
 dependencies = [
  "laravel-rust-inflector",
  "laravel-rust-macro-support",
@@ -3026,7 +3027,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-notifications"
-version = "0.5.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3062,7 +3063,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-oauth"
-version = "0.5.0"
+version = "0.7.0"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -3089,7 +3090,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-queue"
-version = "0.5.0"
+version = "0.7.0"
 dependencies = [
  "async-trait",
  "aws-config",
@@ -3128,7 +3129,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-queue-macros"
-version = "0.5.0"
+version = "0.7.0"
 dependencies = [
  "laravel-rust-macro-support",
  "proc-macro2",
@@ -3138,7 +3139,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-redis"
-version = "0.5.0"
+version = "0.7.0"
 dependencies = [
  "futures-util",
  "inventory",
@@ -3153,7 +3154,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-reverb"
-version = "0.5.0"
+version = "0.7.0"
 dependencies = [
  "axum",
  "futures-util",
@@ -3177,7 +3178,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-schedule"
-version = "0.5.0"
+version = "0.7.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -3212,7 +3213,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-search"
-version = "0.5.0"
+version = "0.7.0"
 dependencies = [
  "futures-util",
  "hex",
@@ -3235,7 +3236,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-validation-macros"
-version = "0.5.0"
+version = "0.7.0"
 dependencies = [
  "jiff",
  "laravel-rust-macro-support",
@@ -3247,7 +3248,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-workflow"
-version = "0.5.0"
+version = "0.7.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -3281,9 +3282,9 @@ dependencies = [
 
 [[package]]
 name = "laravel-vite-rust"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "45ab6914d5afe7eb6d2e656ea90f3ff4156bbfba9fc891f3e5009f2fa98540dc"
+checksum = "959303953e9a4e13d5ef9b5db57c74a72c109f9c6926be4e8288a310867bb614"
 dependencies = [
  "serde",
  "serde_json",
@@ -4184,6 +4185,7 @@ dependencies = [
  "futures-channel",
  "futures-core",
  "futures-util",
+ "h2",
  "http",
  "http-body",
  "http-body-util",

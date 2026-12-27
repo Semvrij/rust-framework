@@ -326,3 +326,9 @@ pub struct TranscriptionFailed {
     /// Failure description.
     pub error: String,
 }
+
+pub(super) async fn dispatch<E: Send + Sync + 'static>(event: E) {
+    if crate::context::Context::current().is_some() {
+        let _ = crate::event::dispatch(event).await;
+    }
+}

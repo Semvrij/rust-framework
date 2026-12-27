@@ -45,7 +45,7 @@ To let users log in to your application with their Google or GitHub account, see
 Enable the `oauth` feature in `Cargo.toml`, along with your database driver:
 
 ```toml
-laravel-rust = { version = "0.5", features = ["oauth", "database-postgres"] }
+laravel-rust = { version = "0.7", features = ["oauth", "database-postgres"] }
 ```
 
 Then call `app.oauth()` in `src/app.rs`. Your application also needs a [session guard](authentication.md#registering-a-guard) and a login page marked with `#[auth::page(login)]`, since guests log in before they approve an app:

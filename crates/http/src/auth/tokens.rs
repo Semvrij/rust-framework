@@ -76,9 +76,7 @@ impl Middleware for RequireScopes {
                 !user.acting_as,
             ),
             None => {
-                let registry = super::services(&request.parts().extensions)?
-                    .resolve::<Registry>()
-                    .await?;
+                let registry = Registry::of(&request).await?;
                 let scopes = registry
                     .guard()?
                     .scopes(&request)
@@ -91,23 +89,24 @@ impl Middleware for RequireScopes {
             Requirement::All(required) => required.iter().all(|scope| scopes.allows(scope)),
             Requirement::Any(required) => required.iter().any(|scope| scopes.allows(scope)),
         };
-        if !allowed {
-            let error = crate::abort_with(403, "Invalid scope provided.");
-            if custom_guard {
-                return Err(error);
-            }
-            let registry = super::services(&request.parts().extensions)?
-                .resolve::<Registry>()
-                .await?;
-            if !registry.accepts_tokens(request.parts()) {
-                return Err(error);
-            }
-            return Err(error.with_header(
-                http::header::WWW_AUTHENTICATE,
-                registry.challenge(request.parts(), Some("insufficient_scope"), required),
-            ));
+        if allowed {
+            return Ok(next.run(request).await);
         }
-        Ok(next.run(request).await)
+
+        let error = crate::abort_with(403, "Invalid scope provided.");
+        if custom_guard {
+            return Err(error);
+        }
+
+        let registry = Registry::of(&request).await?;
+        if !registry.accepts_tokens(request.parts()) {
+            return Err(error);
+        }
+
+        Err(error.with_header(
+            http::header::WWW_AUTHENTICATE,
+            registry.challenge(request.parts(), Some("insufficient_scope"), required),
+        ))
     }
 }
 

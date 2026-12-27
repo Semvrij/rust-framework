@@ -2326,6 +2326,60 @@ async fn query_builder_runs_on_postgres() -> laravel::Result<()> {
     execution_contract(definition(std::env::var("LARAVEL_TEST_POSTGRES_URL")?)).await
 }
 
+#[cfg(feature = "database-postgres")]
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
+async fn json_contains_uses_gin_index_on_postgres() -> laravel::Result<()> {
+    let app = app(definition(std::env::var("LARAVEL_TEST_POSTGRES_URL")?));
+
+    app.scope(async || {
+        let conn = db::default_connection()?;
+        conn.query("CREATE TEMPORARY TABLE qb_json_gin (id SERIAL PRIMARY KEY, options JSONB)")
+            .statement()
+            .await?;
+        conn.query("CREATE INDEX qb_json_gin_options_idx ON qb_json_gin USING gin (options)")
+            .statement()
+            .await?;
+        db::table("qb_json_gin")
+            .insert([
+                values! { options: json!({ "theme": "dark" }) },
+                values! { options: json!({ "theme": "light" }) },
+                values! { options: None::<serde_json::Value> },
+            ])
+            .await?;
+
+        let query = db::table("qb_json_gin").filter(col("options").json_contains(json!({ "theme": "dark" })));
+        let compiled = query.to_sql()?;
+        let plan = db::transaction(async |_| {
+            let tx = db::default_connection()?;
+            tx.query("SET LOCAL enable_seqscan = off").statement().await?;
+            let mut explain = tx.query(db::AssertSqlSafe(format!("EXPLAIN {}", compiled.text())));
+            for binding in compiled.bindings() {
+                explain = explain.bind(binding.clone());
+            }
+            let rows = explain.select_as::<(String,)>().await?;
+            Ok(rows.into_iter().map(|(line,)| line).collect::<Vec<_>>().join("\n"))
+        })
+        .await?;
+
+        assert!(
+            plan.contains("qb_json_gin_options_idx"),
+            "expected GIN index scan in plan:\n{plan}"
+        );
+        assert_eq!(query.count().await?, 1);
+        assert_eq!(
+            db::table("qb_json_gin")
+                .filter(!col("options").json_contains(json!({ "theme": "dark" })))
+                .count()
+                .await?,
+            2
+        );
+
+        Ok(())
+    })
+    .await
+}
+
 #[cfg(feature = "database-mysql")]
 #[tokio::test]
 #[ignore = "requires LARAVEL_TEST_MYSQL_URL pointing to a disposable MySQL or MariaDB database"]
@@ -2783,13 +2837,13 @@ fn new_conditions_group_safely_in_nested_logical_expressions_across_dialects() {
         &build(postgres()),
         concat!(
             r#"select * from "users" where "tenant_id" = $1 and ("#,
-            r#"coalesce(("roles")::jsonb @> $2, false) "#,
+            r#"(("roles")::jsonb @> $2 and ("roles") is not null) "#,
             r#"or "preferences"->'notifications'->>'email' is null "#,
             r#"or "team_id" is distinct from $3 "#,
             r#"or "name"::text ilike $4 "#,
             r#"or ("preferences"->>'theme')::text ilike $5) "#,
             r#"and not ("name"::text ilike $6 "#,
-            r#"or coalesce(("roles")::jsonb @> $7, false)) "#,
+            r#"or (("roles")::jsonb @> $7 and ("roles") is not null)) "#,
             r#"and ((extract(year from "created_at")::integer = $8 "#,
             r#"and extract(month from "created_at")::integer >= $9) "#,
             r#"or ("team_id" is not distinct from $10 and "preferences"->'languages'->>0 = $11))"#,
@@ -2815,7 +2869,7 @@ fn new_conditions_group_safely_in_nested_logical_expressions_across_dialects() {
             &build(conn),
             concat!(
                 "select * from `users` where `tenant_id` = ? and (",
-                "coalesce(json_contains(`roles`, ?), 0) ",
+                "(json_contains(`roles`, ?) and `roles` is not null) ",
                 "or case when json_type(json_extract(`preferences`, '$.\"notifications\".\"email\"')) <> json_type('null') ",
                 "then json_unquote(json_extract(`preferences`, '$.\"notifications\".\"email\"')) end is null ",
                 "or not (`team_id` <=> ?) ",
@@ -2823,7 +2877,7 @@ fn new_conditions_group_safely_in_nested_logical_expressions_across_dialects() {
                 "or case when json_type(json_extract(`preferences`, '$.\"theme\"')) <> json_type('null') ",
                 "then json_unquote(json_extract(`preferences`, '$.\"theme\"')) end collate utf8mb4_unicode_ci like ?) ",
                 "and not (`name` like ? ",
-                "or coalesce(json_contains(`roles`, ?), 0)) ",
+                "or (json_contains(`roles`, ?) and `roles` is not null)) ",
                 "and ((year(`created_at`) = ? and month(`created_at`) >= ?) ",
                 "or (`team_id` <=> ? and case when json_type(json_extract(`preferences`, '$.\"languages\"[0]')) <> json_type('null') ",
                 "then json_unquote(json_extract(`preferences`, '$.\"languages\"[0]')) end = ?))",
@@ -2872,7 +2926,7 @@ fn reversed_filter_order_and_negations_preserve_parentheses_across_dialects() {
         &build(postgres()),
         concat!(
             r#"select * from "users" where ("name"::text not ilike $1 "#,
-            r#"or not (coalesce(("roles")::jsonb @> $2, false))) "#,
+            r#"or not (("roles")::jsonb @> $2 and ("roles") is not null)) "#,
             r#"and "tenant_id" = $3 "#,
             r#"and ("preferences"->'notifications'->>'email' is not null "#,
             r#"or "team_id" is null)"#,
@@ -2885,7 +2939,7 @@ fn reversed_filter_order_and_negations_preserve_parentheses_across_dialects() {
         &build(mysql()),
         concat!(
             "select * from `users` where (`name` not like ? ",
-            "or not (coalesce(json_contains(`roles`, ?), 0))) ",
+            "or not (json_contains(`roles`, ?) and `roles` is not null)) ",
             "and `tenant_id` = ? ",
             "and (case when json_type(json_extract(`preferences`, '$.\"notifications\".\"email\"')) <> json_type('null') ",
             "then json_unquote(json_extract(`preferences`, '$.\"notifications\".\"email\"')) end is not null ",

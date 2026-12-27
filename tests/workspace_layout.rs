@@ -466,16 +466,7 @@ fn dependencies() -> BTreeMap<String, BTreeSet<String>> {
         .expect("`cargo metadata` lists the packages")
         .iter()
         .map(|package| {
-            let dependencies = package["dependencies"]
-                .as_array()
-                .expect("a package's dependencies")
-                .iter()
-                .filter(|dependency| dependency["kind"].is_null())
-                .filter(|dependency| {
-                    dependency["path"]
-                        .as_str()
-                        .is_some_and(|path| Path::new(path).starts_with(repository))
-                })
+            let dependencies = dependencies_under(package, repository)
                 .map(|dependency| dependency["name"].as_str().expect("a dependency's name").to_owned())
                 .collect();
 
@@ -485,6 +476,19 @@ fn dependencies() -> BTreeMap<String, BTreeSet<String>> {
             )
         })
         .collect()
+}
+
+fn dependencies_under<'a>(package: &'a Value, directory: &Path) -> impl Iterator<Item = &'a Value> {
+    package["dependencies"]
+        .as_array()
+        .expect("a package's dependencies")
+        .iter()
+        .filter(|dependency| dependency["kind"].is_null())
+        .filter(move |dependency| {
+            dependency["path"]
+                .as_str()
+                .is_some_and(|path| Path::new(path).starts_with(directory))
+        })
 }
 
 fn metadata(repository: &Path) -> Value {
@@ -584,7 +588,6 @@ impl Package {
             .expect("a manifest in the repository")
             .to_owned();
         let root = manifest.with_file_name("src/lib.rs");
-        let crates = repository.join("crates");
 
         let features = package["features"]
             .as_object()
@@ -595,16 +598,7 @@ impl Package {
                 (feature.clone(), enables.iter().map(text).collect())
             })
             .collect();
-        let internal = package["dependencies"]
-            .as_array()
-            .expect("a package's dependencies")
-            .iter()
-            .filter(|dependency| dependency["kind"].is_null())
-            .filter(|dependency| {
-                dependency["path"]
-                    .as_str()
-                    .is_some_and(|path| Path::new(path).starts_with(&crates))
-            })
+        let internal = dependencies_under(package, &repository.join("crates"))
             .map(|dependency| (text(&dependency["rename"]), text(&dependency["name"])))
             .collect();
 
@@ -618,10 +612,11 @@ impl Package {
                 .and_then(|rest| rest.strip_suffix(';'));
             if let Some((from, item)) = re_export.and_then(|path| path.split_once("::")) {
                 let from = format!("laravel-rust-{from}");
-                match item {
-                    "*" => globs.insert(from),
-                    module => re_exports.insert(module.to_owned(), from).is_some(),
-                };
+                if item == "*" {
+                    globs.insert(from);
+                } else {
+                    re_exports.insert(item.to_owned(), from);
+                }
             }
         }
 

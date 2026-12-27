@@ -34,7 +34,7 @@ A server is a module. Its `#[mcp::server]` function configures it, and it owns e
 Enable the `mcp` feature:
 
 ```toml
-laravel-rust = { version = "0.5", features = ["mcp"] }
+laravel-rust = { version = "0.7", features = ["mcp"] }
 ```
 
 <a name="defining-servers"></a>

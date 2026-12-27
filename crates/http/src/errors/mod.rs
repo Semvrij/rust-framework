@@ -229,9 +229,9 @@ impl Errors {
         E: StdError + Send + Sync + 'static,
         R: crate::http::IntoResponse,
     {
-        self.renderers.push(Arc::new(move |error, request, status| {
+        self.render_any(move |error, request, status| {
             render(error.downcast_ref::<E>()?, request, status).map(|response| response.into_response().into_http())
-        }));
+        });
         self
     }
 
@@ -246,12 +246,11 @@ impl Errors {
         &mut self,
         report: impl Fn(&E) + Send + Sync + 'static,
     ) -> &mut Self {
-        self.reporters.push(Arc::new(move |error| {
+        self.report_all(move |error| {
             if let Some(error) = error.downcast_ref::<E>() {
                 report(error);
             }
-        }));
-        self
+        })
     }
 
     /// Report every failure with the given function, whatever the error's type. As with
@@ -476,7 +475,6 @@ impl ErrorHandler {
             return (status, Html(page::debug(error, status, request))).into_response();
         }
 
-        // A page shows the status's reason, except that a `403` shows its message...
         let message = if status == StatusCode::FORBIDDEN {
             message
         } else {

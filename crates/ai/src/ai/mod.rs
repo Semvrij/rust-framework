@@ -77,9 +77,9 @@ pub use provider::{
     registry,
 };
 pub use prune::{Keep, Prune, prune_messages};
-#[doc(hidden)]
-pub use schema::__validate_constraints;
 pub use schema::Schema;
+#[doc(hidden)]
+pub use schema::{__from_value, __validate_constraints};
 pub use step::{
     BoxedMiddleware, IntoMiddlewareList, IntoStops, Middleware, Next, PendingStep, ProviderOptions, ResponseFormat,
     Step, StepEvent, StepRequest, StepResponse, StepResult, StepStream, Stop, StopContext, middleware_fn,
