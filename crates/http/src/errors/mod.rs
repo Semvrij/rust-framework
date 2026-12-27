@@ -428,7 +428,7 @@ impl ErrorHandler {
         let status = StatusCode::INTERNAL_SERVER_ERROR;
         let reported = self.reporter.report_with(&panic, status, false);
 
-        let mut response = if self.debug {
+        let mut response = if self.shows_details(request) {
             (status, axum::Json(json!({ "message": panic.to_string() }))).into_response()
         } else if request.expects_json() {
             (status, axum::Json(json!({ "message": "Server Error" }))).into_response()
@@ -442,6 +442,10 @@ impl ErrorHandler {
         response
     }
 
+    fn shows_details(&self, request: &Request) -> bool {
+        self.debug && request.extension::<HideErrorDetails>().is_none()
+    }
+
     fn render(
         &self,
         error: &Error,
@@ -450,12 +454,13 @@ impl ErrorHandler {
         request: &Request,
     ) -> Response {
         let is_failure = status.is_server_error();
-        let message = Reporter::public_message_for(error, status, cause, self.debug);
+        let debug = self.shows_details(request);
+        let message = Reporter::public_message_for(error, status, cause, debug);
 
         if request.expects_json() {
             let mut body = json!({ "message": message });
 
-            if self.debug && is_failure {
+            if debug && is_failure {
                 body["error"] = Value::from(error.type_name());
                 if let Some((file, line, _)) = error.origin() {
                     body["file"] = Value::from(file);
@@ -471,7 +476,7 @@ impl ErrorHandler {
             return (status, axum::Json(body)).into_response();
         }
 
-        if self.debug && is_failure {
+        if debug && is_failure {
             return (status, Html(page::debug(error, status, request))).into_response();
         }
 
@@ -519,6 +524,9 @@ fn error_view(status: StatusCode, message: &str) -> Option<crate::view::Html> {
         }
     }
 }
+
+#[derive(Debug, Clone)]
+pub struct HideErrorDetails;
 
 #[derive(Clone)]
 pub(crate) struct ErrorPages(pub(crate) Arc<RenderPage>);

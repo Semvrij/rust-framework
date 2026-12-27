@@ -1,4 +1,4 @@
-//! Tools for testing an application without starting a server.
+//! Tools for testing an application.
 //!
 //! Most application tests send a request to the application and check its response. Write
 //! tests with [`#[laravel::test]`](crate::test). A test that takes an [`Application`] gets a
@@ -11,11 +11,12 @@
 //! - [`RunsJobs`] runs one attempt of a queued job, or one method of a batch callback.
 //! - [`RunsWorkflows`] runs a workflow until it finishes or suspends, and lets the test resume it.
 //! - [`InteractsWithDatabase`] asserts what a test left in the database.
+//! - [`InteractsWithBrowser`] uses a page in a real browser and asserts what it shows.
 //!
-//! [`Application`] also has methods of its own for tests. [`travel`](Application::travel) and
-//! the other time-travel methods move the application's clock, [`swap`](Application::swap)
-//! replaces a service with a fake, and [`listener`](Application::listener) runs one event
-//! listener.
+//! [`Application`] also has methods of its own for tests. [`visit`](Application::visit) opens the
+//! application in a real browser, [`travel`](Application::travel) and the other time-travel
+//! methods move the application's clock, [`swap`](Application::swap) replaces a service with a
+//! fake, and [`listener`](Application::listener) runs one event listener.
 //!
 //! ```no_run
 //! use laravel::testing::prelude::*;
@@ -34,6 +35,7 @@
 //! To learn how to configure tests, refresh the database between them, and use fakes, check
 //! out the [testing guide](https://github.com/laravel/rust-framework/blob/0.x/docs/testing.md).
 
+mod browser;
 mod console;
 #[cfg(feature = "database")]
 mod database;
@@ -44,6 +46,7 @@ mod request;
 mod response;
 mod workflow;
 
+pub use self::browser::{City, Device, InteractsWithBrowser, IntoField, IntoValues, Page, PendingPage, Steps};
 pub use self::console::{MakesConsoleRequests, TestCommand, TestCommandResult};
 #[cfg(feature = "database")]
 pub use self::database::{DatabaseAssertion, InteractsWithDatabase};
