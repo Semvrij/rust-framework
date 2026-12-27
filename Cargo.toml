@@ -284,6 +284,7 @@ laravel-rust-ai-macros = { path = "macros/ai", version = "=0.7.0" }
 aes = "0.9"
 aes-gcm = "0.11"
 anyhow = "1"
+argon2 = "0.6"
 async-stream = "0.3"
 async-trait = "0.1"
 aws-config = { version = "1.13", default-features = false, features = ["rt-tokio", "credentials-process", "sso"] }

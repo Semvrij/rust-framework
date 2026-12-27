@@ -37,7 +37,7 @@ async fn testing_applications_fill_unset_defaults_with_their_own_key() {
 
     assert!(app.config().app.debug);
     assert_eq!(app.config().app.base_path, *dir);
-    assert_eq!(app.config().hashing.rounds, 4);
+    assert_eq!(app.config().hashing.bcrypt.rounds, 4);
     assert_ne!(app.config().app.key, other.config().app.key);
     app.get("/remember").await.assert_ok();
 }
@@ -70,12 +70,12 @@ fn testing_applications_read_dotenv_and_prefer_env_testing_with_code_overrides()
     assert_eq!(app.config().app.env, laravel::config::app::Environment::Testing);
     assert_eq!(app.config().app.key.as_deref(), Some(key.as_str()));
     assert_eq!(app.config().cache.default, "memory");
-    assert_eq!(app.config().hashing.rounds, 4);
+    assert_eq!(app.config().hashing.bcrypt.rounds, 4);
     assert_eq!(app.config().section::<Billing>().currency, "eur");
 
     let from_dotenv = Application::configure().for_testing(&dir).create();
     assert_eq!(from_dotenv.config().cache.default, "database");
-    assert_eq!(from_dotenv.config().hashing.rounds, 12);
+    assert_eq!(from_dotenv.config().hashing.bcrypt.rounds, 12);
 
     // `.env.testing` replaces `.env` when present, and blank `APP_KEY=` falls back to a fresh key...
     std::fs::write(
@@ -89,7 +89,7 @@ fn testing_applications_read_dotenv_and_prefer_env_testing_with_code_overrides()
     assert_eq!(from_env_testing.config().section::<Billing>().currency, "gbp");
     assert!(from_env_testing.config().app.key.is_some());
     assert_ne!(from_env_testing.config().app.key.as_deref(), Some(key.as_str()));
-    assert_eq!(from_env_testing.config().hashing.rounds, 4);
+    assert_eq!(from_env_testing.config().hashing.bcrypt.rounds, 4);
 }
 
 #[test]
@@ -101,7 +101,7 @@ fn extra_variables_replace_the_environment_in_any_order() {
         .create();
 
     assert_eq!(app.config().app.name, "Bookings");
-    assert_eq!(app.config().hashing.rounds, 10);
+    assert_eq!(app.config().hashing.bcrypt.rounds, 10);
     assert!(!app.config().app.debug);
 
     let error = Application::configure()

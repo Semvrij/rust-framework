@@ -52,6 +52,10 @@ pub(super) fn string_type(field: &Field<'_>) -> Option<Message> {
 }
 
 pub(super) fn password(field: &Field<'_>) -> Option<Message> {
+    if !crate::hash::enforce_max_password_bytes() {
+        return None;
+    }
+
     let max = crate::hash::MAX_PASSWORD_BYTES;
     field
         .decoded

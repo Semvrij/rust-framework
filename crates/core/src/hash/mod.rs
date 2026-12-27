@@ -1,11 +1,15 @@
 //! `laravel::hash`, which the `laravel-rust` package documents.
 
+mod argon;
+
 use std::fmt;
 use std::ops::RangeInclusive;
 use std::str::FromStr;
 
 use bcrypt::{HashParts, Version};
 
+pub use self::argon::{valid_argon, valid_argon_memory, valid_argon_threads, valid_argon_time};
+use crate::config::hashing::{Driver, Hashing};
 use crate::context::{Context, Internals};
 use crate::error::Error;
 
@@ -29,16 +33,35 @@ pub fn valid_rounds(rounds: u32) -> Result<u32, String> {
     }
 }
 
+/// Validates every setting in the [`Hashing`] configuration section.
+///
+/// # Errors
+///
+/// Fails with a message naming the invalid bcrypt or Argon2 setting.
+pub fn validate_config(config: &Hashing) -> Result<(), String> {
+    valid_rounds(config.bcrypt.rounds)?;
+    valid_argon(&config.argon)?;
+
+    Ok(())
+}
+
 /// The most bytes of a password bcrypt uses.
 pub const MAX_PASSWORD_BYTES: usize = 72;
 
 /// Internal marker name used when deserializing [`Password`] so the validation deserializer can
-/// record password paths and enforce [`MAX_PASSWORD_BYTES`].
+/// record password paths and enforce [`MAX_PASSWORD_BYTES`] when hashing with bcrypt.
 pub const PASSWORD_NEWTYPE: &str = "__laravel_password";
 
-/// Hashes a password with the configured rounds and returns the `$2y$` hash to store.
+/// Whether the active hashing driver enforces bcrypt's [`MAX_PASSWORD_BYTES`] limit.
+#[must_use]
+pub fn enforce_max_password_bytes() -> bool {
+    Context::current().is_none_or(|context| context.config().hashing.driver == Driver::Bcrypt)
+}
+
+/// Hashes a password with the configured driver and cost settings and returns the hash to store.
 ///
-/// The hashing runs on Tokio's blocking pool.
+/// The hashing runs on Tokio's blocking pool. Bcrypt produces a `$2y$` hash, Argon2i produces an
+/// `$argon2i$` PHC hash, and Argon2id produces an `$argon2id$` PHC hash.
 ///
 /// ```no_run
 /// # async fn example() -> laravel::Result<()> {
@@ -48,33 +71,48 @@ pub const PASSWORD_NEWTYPE: &str = "__laravel_password";
 ///
 /// # Errors
 ///
-/// Fails with a `422` [`PasswordTooLong`] error when the password is longer than
-/// [`MAX_PASSWORD_BYTES`], because bcrypt would otherwise cut it short. Fails with a `500` when
-/// hashing can't run.
+/// Fails with a `422` [`PasswordTooLong`] error when using [`Driver::Bcrypt`] and the password is
+/// longer than [`MAX_PASSWORD_BYTES`], because bcrypt would otherwise cut it short. Fails with a
+/// `500` when hashing can't run.
 ///
 /// # Panics
 ///
 /// Panics outside of the application, as described for [`Context`], and without a Tokio runtime.
 pub async fn make(password: impl AsRef<str>) -> crate::Result<PasswordHash> {
-    let rounds = rounds("laravel::hash::make()");
+    let config = hashing("laravel::hash::make()");
     let password = password.as_ref();
 
-    if password.len() > MAX_PASSWORD_BYTES {
-        return Err(Error::new(422, PasswordTooLong));
+    match config.driver {
+        Driver::Bcrypt => {
+            if password.len() > MAX_PASSWORD_BYTES {
+                return Err(Error::new(422, PasswordTooLong));
+            }
+
+            let password = password.to_owned();
+            let rounds = config.bcrypt.rounds;
+            let parts = tokio::task::spawn_blocking(move || bcrypt::hash_with_result(password, rounds)).await??;
+
+            Ok(PasswordHash(parts.format_for_version(Version::TwoY)))
+        }
+        driver @ (Driver::Argon | Driver::Argon2id) => {
+            let password = password.as_bytes().to_vec();
+            let argon = config.argon;
+            let hashed = tokio::task::spawn_blocking(move || argon::hash_password(driver, &password, &argon))
+                .await?
+                .map_err(Error::msg)?;
+
+            Ok(PasswordHash(hashed))
+        }
     }
-
-    let password = password.to_owned();
-    let parts = tokio::task::spawn_blocking(move || bcrypt::hash_with_result(password, rounds)).await??;
-
-    Ok(PasswordHash(parts.format_for_version(Version::TwoY)))
 }
 
 /// Returns whether a password matches a stored hash.
 ///
-/// The check runs on Tokio's blocking pool. An empty hash, a malformed hash, or a hash from
-/// another algorithm never matches. Bcrypt uses only the first [`MAX_PASSWORD_BYTES`] of a
-/// password, so `check` compares only those bytes of a longer password. Hashes that other
-/// applications made from long passwords still verify.
+/// The check runs on Tokio's blocking pool. It verifies `$2y$`, `$2a$`, `$2b$`, `$argon2i$`, and
+/// `$argon2id$` hashes regardless of the configured driver. An empty hash, a malformed hash, an
+/// Argon2 hash whose parameters exceed safe verification bounds, or a hash from another algorithm
+/// never matches. Bcrypt uses only the first [`MAX_PASSWORD_BYTES`] of a password, so `check`
+/// compares only those bytes of a longer password against a bcrypt hash.
 ///
 /// ```no_run
 /// # async fn example(stored: String) {
@@ -90,21 +128,31 @@ pub async fn make(password: impl AsRef<str>) -> crate::Result<PasswordHash> {
 pub async fn check(password: impl AsRef<str>, hash: impl AsRef<str>) -> bool {
     let hash = hash.as_ref();
 
-    if !is_bcrypt(hash) {
-        return false;
+    if is_bcrypt(hash) {
+        let (password, hash) = (password.as_ref().to_owned(), hash.to_owned());
+
+        return tokio::task::spawn_blocking(move || bcrypt::verify(password, &hash).unwrap_or(false))
+            .await
+            .unwrap_or(false);
     }
 
-    let (password, hash) = (password.as_ref().to_owned(), hash.to_owned());
+    if argon::is_argon_prefix(hash) {
+        let (password, hash) = (password.as_ref().as_bytes().to_vec(), hash.to_owned());
 
-    tokio::task::spawn_blocking(move || bcrypt::verify(password, &hash).unwrap_or(false))
-        .await
-        .unwrap_or(false)
+        return tokio::task::spawn_blocking(move || argon::verify(&password, &hash))
+            .await
+            .unwrap_or(false);
+    }
+
+    false
 }
 
 /// Returns whether a stored hash should be replaced.
 ///
-/// It returns `true` unless the hash is a `$2y$` bcrypt hash with the configured rounds. After
-/// [`check`] accepts the password, hash the password again with [`make`] and store the new hash.
+/// It returns `true` unless the hash matches the configured driver and cost settings (`$2y$` with
+/// the configured bcrypt rounds, or `$argon2i$`/`$argon2id$` v19 with the configured memory, time,
+/// and threads). After [`check`] accepts the password, hash the password again with [`make`] and
+/// store the new hash.
 ///
 /// ```no_run
 /// # async fn example(password: &str, stored: laravel::hash::PasswordHash) -> laravel::Result<()> {
@@ -120,16 +168,23 @@ pub async fn check(password: impl AsRef<str>, hash: impl AsRef<str>) -> bool {
 /// Panics outside of the application, as described for [`Context`].
 #[track_caller]
 pub fn needs_rehash(hash: impl AsRef<str>) -> bool {
-    let rounds = rounds("laravel::hash::needs_rehash()");
+    let config = hashing("laravel::hash::needs_rehash()");
+    let hash = hash.as_ref();
 
-    cost(hash.as_ref()) != Some(rounds)
+    match config.driver {
+        Driver::Bcrypt => cost(hash) != Some(config.bcrypt.rounds),
+        driver @ (Driver::Argon | Driver::Argon2id) => match argon::parse(hash) {
+            Some((parsed_driver, parsed_argon, _)) => parsed_driver != driver || parsed_argon != config.argon,
+            None => true,
+        },
+    }
 }
 
 /// Whether a login's password matches the account's hash, if the account exists. It takes at least
-/// as long as hashing with the configured rounds, so a failed login takes as long whether the
-/// account is missing, has no usable hash, or has a hash with fewer rounds.
+/// as long as hashing with the configured driver and cost settings, so a failed login takes as
+/// long whether the account is missing, has no usable hash, or has an older hash.
 pub async fn check_login(password: &str, hash: Option<&PasswordHash>) -> bool {
-    let Some(hash) = hash.filter(|hash| is_bcrypt(hash.as_str())) else {
+    let Some(hash) = hash.filter(|hash| is_supported_hash(hash.as_str())) else {
         waste_time(password).await;
         return false;
     };
@@ -141,17 +196,34 @@ pub async fn check_login(password: &str, hash: Option<&PasswordHash>) -> bool {
     tokio::join!(check(password, hash), waste_time(password)).0
 }
 
-/// Spend the time a [`check`] with the configured rounds takes, without a hash to check against.
+/// Spend the time a [`check`] with the configured driver and cost takes, without a hash to check
+/// against.
 async fn waste_time(password: &str) {
-    let rounds = rounds("laravel::auth");
-    let password = password.as_bytes()[..password.len().min(MAX_PASSWORD_BYTES)].to_vec();
+    let config = hashing("laravel::auth");
 
-    let _ = tokio::task::spawn_blocking(move || bcrypt::hash(password, rounds)).await;
+    match config.driver {
+        Driver::Bcrypt => {
+            let rounds = config.bcrypt.rounds;
+            let password = password.as_bytes()[..password.len().min(MAX_PASSWORD_BYTES)].to_vec();
+
+            let _ = tokio::task::spawn_blocking(move || bcrypt::hash(password, rounds)).await;
+        }
+        driver @ (Driver::Argon | Driver::Argon2id) => {
+            let argon = config.argon;
+            let password = password.as_bytes().to_vec();
+
+            let _ = tokio::task::spawn_blocking(move || argon::hash_password(driver, &password, &argon)).await;
+        }
+    }
 }
 
 #[track_caller]
-fn rounds(helper: &str) -> u32 {
-    Context::expect(helper).config().hashing.rounds
+fn hashing(helper: &str) -> Hashing {
+    Context::expect(helper).config().hashing.clone()
+}
+
+fn is_supported_hash(hash: &str) -> bool {
+    is_bcrypt(hash) || argon::parse(hash).is_some()
 }
 
 fn is_bcrypt(hash: &str) -> bool {
@@ -166,7 +238,8 @@ fn cost(hash: &str) -> Option<u32> {
     HashParts::from_str(hash).ok().map(|parts| parts.get_cost())
 }
 
-/// The error for a password longer than [`MAX_PASSWORD_BYTES`], which [`make`] refuses to hash.
+/// The error for a password longer than [`MAX_PASSWORD_BYTES`], which [`make`] refuses to hash
+/// when using bcrypt.
 ///
 /// Declare form fields as [`Password`], so that a password this long fails validation instead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -242,8 +315,9 @@ impl From<PasswordHash> for String {
 /// [`check`].
 ///
 /// In a struct that derives `Validate`, a `Password` field must be a string of at most
-/// [`MAX_PASSWORD_BYTES`]. A password too long to hash fails validation with a message on the
-/// field.
+/// [`MAX_PASSWORD_BYTES`] when hashing with bcrypt. A password too long for bcrypt fails
+/// validation with a message on the field. Under Argon2i and Argon2id, passwords of any length are
+/// accepted.
 ///
 /// ```
 /// use laravel::hash::Password;

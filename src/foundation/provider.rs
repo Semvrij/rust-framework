@@ -228,7 +228,6 @@ pub(super) fn framework() -> Providers {
     providers.add(crate::ai::AiServiceProvider);
     #[cfg(feature = "oauth")]
     providers.add(crate::oauth::OAuthServiceProvider);
-    providers.add(super::providers::StorageServiceProvider);
     providers.add(super::providers::ClientServiceProvider);
     providers.add(super::providers::AuthServiceProvider);
     providers.add(super::providers::EventsServiceProvider);

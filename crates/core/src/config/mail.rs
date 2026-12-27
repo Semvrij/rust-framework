@@ -316,13 +316,13 @@ impl Ses {
     ///
     /// | Variable | Setting |
     /// | --- | --- |
-    /// | `AWS_DEFAULT_REGION` | `region` |
+    /// | `SES_REGION`, then `AWS_DEFAULT_REGION` | `region` |
     /// | `AWS_ENDPOINT_URL_SESV2` | `endpoint` |
     /// | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` | `credentials`, when both the key and the secret are set |
     /// | `SES_CONFIGURATION_SET` | `configuration_set` |
     pub fn from_env(env: &Env) -> Self {
         Self {
-            region: env.get("AWS_DEFAULT_REGION"),
+            region: env.get("SES_REGION").or_else(|| env.get("AWS_DEFAULT_REGION")),
             endpoint: env.get("AWS_ENDPOINT_URL_SESV2"),
             credentials: AwsCredentials::from_env(env),
             configuration_set: env.get("SES_CONFIGURATION_SET"),
@@ -446,6 +446,15 @@ mod tests {
         };
         assert_eq!(resend.key, "re_123");
         assert!(!format!("{resend:?}").contains("re_123"));
+    }
+
+    #[test]
+    fn ses_uses_its_own_region_unless_it_is_empty() {
+        for (region, expected) in [("eu-west-1", "eu-west-1"), ("", "us-east-1")] {
+            let env = Env::from_iter([("AWS_DEFAULT_REGION", "us-east-1"), ("SES_REGION", region)]);
+
+            assert_eq!(Ses::from_env(&env).region.as_deref(), Some(expected));
+        }
     }
 
     #[test]

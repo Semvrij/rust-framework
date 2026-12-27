@@ -69,6 +69,7 @@ pub struct Registrar {
     pub(crate) sessions: Drivers,
     pub(crate) features: crate::feature::Drivers,
     pub(crate) cache: crate::cache::Drivers,
+    pub(crate) storage: crate::storage::Drivers,
     pub(crate) mail: crate::mail::Drivers,
     pub(crate) queue: crate::queue::Drivers,
     pub(crate) workflow: crate::workflow::Drivers,
@@ -114,6 +115,7 @@ impl Registrar {
             sessions: Drivers::default(),
             features: crate::feature::Drivers::default(),
             cache: crate::cache::Drivers::default(),
+            storage: crate::storage::Drivers::default(),
             mail: crate::mail::Drivers::default(),
             queue: crate::queue::Drivers::default(),
             workflow: crate::workflow::Drivers::default(),
@@ -251,6 +253,37 @@ impl Registrar {
     /// ```
     pub const fn cache(&mut self) -> &mut crate::cache::Drivers {
         &mut self.cache
+    }
+
+    /// Returns the storage drivers, to register a named disk driver. The driver's factory creates
+    /// each disk that uses the driver when the disk is first used.
+    ///
+    /// ```
+    /// use laravel::container::Registrar;
+    /// use laravel::foundation::ServiceProvider;
+    /// # use laravel::storage::{ByteStream, Driver, EntryKind, EntryStream, Metadata, NotFound, ReadFile};
+    /// # struct GcsDriver;
+    /// # impl Driver for GcsDriver {
+    /// #     async fn read(&self, path: &str) -> laravel::Result<ReadFile> { Err(NotFound::new(path).into()) }
+    /// #     async fn write(&self, _: &str, _: ByteStream) -> laravel::Result<()> { Ok(()) }
+    /// #     async fn metadata(&self, path: &str) -> laravel::Result<Metadata> { Err(NotFound::new(path).into()) }
+    /// #     async fn delete(&self, _: &str) -> laravel::Result<()> { Ok(()) }
+    /// #     async fn list(&self, _: &str, _: EntryKind, _: bool) -> laravel::Result<EntryStream> {
+    /// #         Ok(Box::pin(laravel::stream::empty()))
+    /// #     }
+    /// #     async fn delete_directory(&self, _: &str) -> laravel::Result<()> { Ok(()) }
+    /// # }
+    ///
+    /// struct GcsServiceProvider;
+    ///
+    /// impl ServiceProvider for GcsServiceProvider {
+    ///     fn register(&self, app: &mut Registrar) {
+    ///         app.storage().extend("gcs", async |_app, _definition| Ok(GcsDriver));
+    ///     }
+    /// }
+    /// ```
+    pub const fn storage(&mut self) -> &mut crate::storage::Drivers {
+        &mut self.storage
     }
 
     /// Returns the search engine drivers, to register a named engine. `SEARCH_ENGINE` set to the

@@ -1,12 +1,27 @@
 use laravel::Application;
 use laravel::config::Env;
-use laravel::config::hashing::Hashing;
-use laravel::hash::{self, PasswordTooLong};
+use laravel::config::hashing::{Argon, Driver, Hashing};
+use laravel::hash::{self, Password, PasswordTooLong};
 use laravel::http::StatusCode;
+use laravel::routing::{Router, Routing};
+use laravel::testing::MakesHttpRequests;
+use laravel::validation::Valid;
+use serde_json::json;
 
 fn app(rounds: &str) -> Application {
     Application::configure()
         .replace_env(Env::from_iter([("BCRYPT_ROUNDS", rounds)]))
+        .create()
+}
+
+fn argon_app(driver: &str, memory: &str, time: &str, threads: &str) -> Application {
+    Application::configure()
+        .replace_env(Env::from_iter([
+            ("HASH_DRIVER", driver),
+            ("ARGON_MEMORY", memory),
+            ("ARGON_TIME", time),
+            ("ARGON_THREADS", threads),
+        ]))
         .create()
 }
 
@@ -27,6 +42,52 @@ async fn passwords_hash_as_2y_with_the_configured_rounds_and_check() {
         .unwrap();
 }
 
+fn random_secret() -> String {
+    let mut bytes = [0_u8; 16];
+    getrandom::fill(&mut bytes).expect("OS randomness");
+    hex::encode(bytes)
+}
+
+#[tokio::test]
+async fn argon_drivers_hash_verify_and_detect_rehash() {
+    for (driver, prefix, other_driver) in [
+        ("argon", "$argon2i$v=19$m=1024,t=2,p=2$", "argon2id"),
+        ("argon2id", "$argon2id$v=19$m=1024,t=2,p=2$", "argon"),
+    ] {
+        let configured = argon_app(driver, "1024", "2", "2");
+        let secret = random_secret();
+        let wrong = random_secret();
+        let hash = configured
+            .scope(async || {
+                let first = hash::make(&secret).await?;
+                let second = hash::make(&secret).await?;
+
+                assert!(first.as_str().starts_with(prefix), "expected {driver} hash prefix");
+                assert_ne!(first, second, "each hash has its own salt");
+                assert!(hash::check(&secret, &first).await);
+                assert!(!hash::check(&wrong, &first).await);
+                assert!(!hash::needs_rehash(&first));
+                Ok::<_, laravel::Error>(first)
+            })
+            .await
+            .unwrap();
+
+        argon_app(driver, "2048", "2", "2")
+            .scope(async || assert!(hash::needs_rehash(&hash)))
+            .await;
+        argon_app(driver, "1024", "3", "2")
+            .scope(async || assert!(hash::needs_rehash(&hash)))
+            .await;
+        argon_app(driver, "1024", "2", "1")
+            .scope(async || assert!(hash::needs_rehash(&hash)))
+            .await;
+        argon_app(other_driver, "1024", "2", "2")
+            .scope(async || assert!(hash::needs_rehash(&hash)))
+            .await;
+        app("4").scope(async || assert!(hash::needs_rehash(&hash))).await;
+    }
+}
+
 #[tokio::test]
 async fn hashes_need_rehashing_unless_they_are_2y_with_the_configured_rounds() {
     let hash = app("4")
@@ -44,47 +105,153 @@ async fn hashes_need_rehashing_unless_they_are_2y_with_the_configured_rounds() {
         })
         .await;
     app("5").scope(async || assert!(hash::needs_rehash(&hash))).await;
+    argon_app("argon2id", "1024", "1", "1")
+        .scope(async || assert!(hash::needs_rehash(&hash)))
+        .await;
 }
 
 #[tokio::test]
-async fn passwords_over_72_bytes_are_refused_rather_than_cut_short() {
+async fn passwords_over_72_bytes_are_refused_only_for_bcrypt() {
+    let at_limit = "é".repeat(36);
+    let over_limit = format!("{at_limit}a");
+
     app("4")
         .scope(async || {
-            let at_limit = "é".repeat(36);
             let hash = hash::make(&at_limit).await.unwrap();
             assert!(hash::check(&at_limit, &hash).await);
 
-            let error = hash::make(&format!("{at_limit}a")).await.unwrap_err();
+            let error = hash::make(&over_limit).await.unwrap_err();
             assert!(error.is::<PasswordTooLong>());
             assert_eq!(error.status(), StatusCode::UNPROCESSABLE_ENTITY);
         })
         .await;
-}
 
-#[test]
-fn rounds_default_to_12_and_must_be_ones_bcrypt_accepts() {
-    assert_eq!(Hashing::default().rounds, 12);
-    assert_eq!(Hashing::from_env(&Env::default()).rounds, 12);
-
-    for invalid in ["3", "32", "twelve"] {
-        let env = Env::from_iter([("BCRYPT_ROUNDS", invalid)]);
-
-        assert_eq!(Hashing::from_env(&env).rounds, 12);
-        assert!(env.validate().unwrap_err().to_string().contains("BCRYPT_ROUNDS"));
+    for driver in ["argon", "argon2id"] {
+        argon_app(driver, "1024", "1", "1")
+            .scope(async || {
+                let hash = hash::make(&over_limit).await.unwrap();
+                assert!(hash::check(&over_limit, &hash).await);
+                assert!(!hash::check(&at_limit, &hash).await);
+            })
+            .await;
     }
 }
 
+#[tokio::test]
+async fn password_validation_allows_long_passwords_under_argon() {
+    #[laravel::input]
+    #[validate(anyone)]
+    struct SignUp {
+        #[validate(required)]
+        password: Password,
+    }
+
+    async fn sign_up(Valid(form): Valid<SignUp>) -> laravel::Result<StatusCode> {
+        let hashed = hash::make(&form.password).await?;
+        assert!(hashed.as_str().starts_with("$argon2id$v=19$m=1024,t=1,p=1$"));
+        assert!(hash::check(&form.password, &hashed).await);
+
+        Ok(StatusCode::NO_CONTENT)
+    }
+
+    let app = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_env("HASH_DRIVER", "argon2id")
+        .with_routing(|routing: &mut Routing, _| {
+            routing.api(|route: &mut Router| {
+                route.post("/sign-up", sign_up);
+            });
+        })
+        .create();
+
+    let long_password = "a".repeat(100);
+    app.post("/api/sign-up")
+        .json(json!({ "password": long_password }))
+        .await
+        .assert_status(StatusCode::NO_CONTENT);
+}
+
 #[test]
-fn rounds_set_out_of_range_in_code_stop_the_application_from_starting() {
+fn hashing_config_defaults_and_validates_env_values() {
+    let default = Hashing::default();
+    assert_eq!(default.driver, Driver::Bcrypt);
+    assert_eq!(default.bcrypt.rounds, 12);
+    assert_eq!(
+        default.argon,
+        Argon {
+            memory: 65_536,
+            threads: 1,
+            time: 4,
+        }
+    );
+    assert_eq!(Hashing::from_env(&Env::default()), default);
+
+    let configured = Hashing::from_env(&Env::from_iter([
+        ("HASH_DRIVER", "ARGON2ID"),
+        ("BCRYPT_ROUNDS", "10"),
+        ("ARGON_MEMORY", "32768"),
+        ("ARGON_THREADS", "2"),
+        ("ARGON_TIME", "3"),
+    ]));
+    assert_eq!(configured.driver, Driver::Argon2id);
+    assert_eq!(configured.bcrypt.rounds, 10);
+    assert_eq!(
+        configured.argon,
+        Argon {
+            memory: 32_768,
+            threads: 2,
+            time: 3,
+        }
+    );
+
+    for (key, invalid) in [
+        ("HASH_DRIVER", "md5"),
+        ("BCRYPT_ROUNDS", "3"),
+        ("BCRYPT_ROUNDS", "32"),
+        ("BCRYPT_ROUNDS", "twelve"),
+        ("ARGON_MEMORY", "4"),
+        ("ARGON_MEMORY", "1000000"),
+        ("ARGON_THREADS", "0"),
+        ("ARGON_THREADS", "256"),
+        ("ARGON_TIME", "0"),
+        ("ARGON_TIME", "101"),
+    ] {
+        let env = Env::from_iter([(key, invalid)]);
+
+        assert_eq!(Hashing::from_env(&env), default);
+        assert!(env.validate().unwrap_err().to_string().contains(key));
+    }
+
+    let env = Env::from_iter([("ARGON_MEMORY", "8"), ("ARGON_THREADS", "2")]);
+    assert_eq!(Hashing::from_env(&env).argon, default.argon);
+    assert!(env.validate().unwrap_err().to_string().contains("ARGON_MEMORY"));
+}
+
+#[test]
+fn invalid_hashing_settings_in_code_stop_the_application_from_starting() {
     let error = Application::configure()
         .replace_env(Env::default())
-        .with_config(|config, _| config.hashing.rounds = 40)
+        .with_config(|config, _| config.hashing.bcrypt.rounds = 40)
         .try_create()
         .unwrap_err();
 
     assert_eq!(
         error.to_string(),
         "the application's password hashing is invalid: bcrypt's rounds must be between 4 and 31, not 40"
+    );
+
+    let argon_error = Application::configure()
+        .replace_env(Env::default())
+        .with_config(|config, _| {
+            config.hashing.argon.memory = 8;
+            config.hashing.argon.threads = 2;
+        })
+        .try_create()
+        .unwrap_err();
+
+    assert_eq!(
+        argon_error.to_string(),
+        "the application's password hashing is invalid: argon memory (8 KiB) must be at least 8 times threads (2)"
     );
 }
 

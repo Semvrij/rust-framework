@@ -1267,6 +1267,10 @@ async fn streaming_events_sse_vercel_ag_ui_and_broadcast() {
             .unwrap();
         assert_eq!(resp.output, "Live broadcast");
         assert!(!broadcast_fake.broadcast_named("text_delta").is_empty());
+        assert_eq!(
+            broadcast_fake.broadcast_named("stream_end")[0].payload["type"],
+            "stream_end"
+        );
     })
     .await;
 
@@ -1282,6 +1286,17 @@ async fn streaming_events_sse_vercel_ag_ui_and_broadcast() {
         let sse_body = sse_res.text();
         assert!(sse_body.contains("event: text_delta"), "body: {sse_body}");
         assert!(sse_body.contains("Laravel SSE"), "body: {sse_body}");
+
+        // Each event's JSON type matches its name, through the final event...
+        let mut names = Vec::new();
+        for frame in sse_body.trim_end().split("\n\n") {
+            let (name, data) = frame.split_once("\ndata: ").unwrap();
+            let name = name.strip_prefix("event: ").unwrap();
+            let data: serde_json::Value = serde_json::from_str(data).unwrap();
+            assert_eq!(data["type"], name);
+            names.push(name);
+        }
+        assert_eq!(names.last(), Some(&"stream_end"), "body: {sse_body}");
 
         let vercel_res = app.get("/vercel").await;
         vercel_res.assert_ok();

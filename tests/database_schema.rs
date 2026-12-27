@@ -1174,6 +1174,20 @@ async fn execution_contract(db: Connection) -> laravel::Result<()> {
         );
     }
 
+    if driver != Driver::MariaDb {
+        db.query("create unique index sb_author_title on sb_articles (user_id, (lower(title)))")
+            .statement()
+            .await?;
+        assert!(!db.schema().has_unique("sb_articles", ["user_id"]).await?);
+        assert!(db.schema().has_unique("sb_articles", "sb_author_title").await?);
+    }
+    if driver == Driver::Postgres {
+        db.query("create unique index sb_title on sb_articles (title) include (user_id)")
+            .statement()
+            .await?;
+        assert!(db.schema().has_unique("sb_articles", ["title"]).await?);
+    }
+
     // Adding an enumeration value and widening an auto-incrementing key are common changes...
     db.schema().drop_if_exists("sb_tickets").await?;
     db.schema()
