@@ -337,6 +337,10 @@ pub(crate) async fn load_conversation(target: &ConversationTarget, max_messages:
     }
 }
 
+/// How many conversations one prune statement deletes, within every database's limit on placeholders.
+#[cfg(feature = "database")]
+const PRUNE_CHUNK: usize = 1_000;
+
 /// Delete stored conversations (and their messages) whose `updated_at` timestamp is older than
 /// `older_than`, returning the number of conversations removed.
 ///
@@ -351,34 +355,33 @@ pub async fn prune_conversations(older_than: impl Into<jiff::ZonedDateTimeArithm
         .checked_sub(jiff::SignedDuration::try_from(duration).unwrap_or_default())
         .map_err(|error| Error::msg(format!("invalid prune duration: {error}")))?;
 
-    #[derive(crate::db::FromRow)]
-    struct IdRow {
-        id: String,
+    let mut deleted = 0;
+    loop {
+        let ids: Vec<String> = crate::db::table("agent_conversations")
+            .filter(crate::db::col("updated_at").lt(cutoff))
+            .order_by("updated_at")
+            .limit(PRUNE_CHUNK as u64)
+            .use_write_connection()
+            .pluck("id")
+            .await?;
+
+        if ids.is_empty() {
+            return Ok(deleted);
+        }
+
+        deleted += crate::db::transaction(async |_| {
+            crate::db::table("agent_conversation_messages")
+                .filter(crate::db::col("conversation_id").is_in(&ids))
+                .delete()
+                .await?;
+
+            crate::db::table("agent_conversations")
+                .filter(crate::db::col("id").is_in(&ids))
+                .delete()
+                .await
+        })
+        .await?;
     }
-
-    let expired: Vec<IdRow> = crate::db::table("agent_conversations")
-        .select(["id"])
-        .filter(crate::db::col("updated_at").lt(cutoff))
-        .get()
-        .await?;
-
-    if expired.is_empty() {
-        return Ok(0);
-    }
-
-    let ids: Vec<&str> = expired.iter().map(|row| row.id.as_str()).collect();
-
-    crate::db::table("agent_conversation_messages")
-        .filter(crate::db::col("conversation_id").is_in(ids.clone()))
-        .delete()
-        .await?;
-
-    let deleted = crate::db::table("agent_conversations")
-        .filter(crate::db::col("id").is_in(ids))
-        .delete()
-        .await?;
-
-    Ok(deleted)
 }
 
 /// Delete stored conversations older than `older_than`.

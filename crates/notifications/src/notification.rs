@@ -468,7 +468,6 @@ impl<T, N, C: sealed::Channels<T, N>> Channels<T, N> for C {}
 /// The channels that one notifiable receives, as [`Notification::channels`] picks them.
 pub struct Selected<T, N> {
     channels: Vec<SelectedChannel<T, N>>,
-    notification: PhantomData<fn(&T, &N)>,
 }
 
 struct SelectedChannel<T, N> {
@@ -479,13 +478,6 @@ struct SelectedChannel<T, N> {
 }
 
 impl<T, N> Selected<T, N> {
-    const fn new() -> Self {
-        Self {
-            channels: Vec::new(),
-            notification: PhantomData,
-        }
-    }
-
     /// Add a channel that the notifiable receives, as in `channels.add(Sms)`.
     ///
     /// Adding a channel twice still sends it once.
@@ -785,11 +777,10 @@ impl<'a, N: Sync, T: Notification<N>> IntoFuture for PendingQueue<'a, N, T> {
             let deliveries = prepare(&context, self.locale.as_deref(), &self.notification, &self.notifiables)?;
 
             if let Some(recording) = context.part::<Fakes>().active() {
-                for (_, messages) in &deliveries {
-                    for (_, message) in messages {
-                        message.queue_placement(&context, &self.placement)?;
-                    }
+                for (_, message) in deliveries.iter().flat_map(|(_, messages)| messages) {
+                    message.queue_placement(&context, &self.placement)?;
                 }
+
                 let deliveries = with_routes::<N, T>(deliveries);
                 let notification = self.notification;
                 let record = move || async move {
@@ -831,7 +822,7 @@ fn prepare<'n, N, T: Notification<N>>(
 ) -> Result<Vec<(&'n N, Vec<Localized>)>> {
     let mut deliveries = Vec::new();
     for notifiable in notifiables {
-        let mut selected = Selected::new();
+        let mut selected = Selected { channels: Vec::new() };
         notification.channels(notifiable, &mut selected);
 
         let mut messages = Vec::new();
@@ -844,8 +835,11 @@ fn prepare<'n, N, T: Notification<N>>(
                 .clone()
                 .sync_scope(|| (channel.prepare)(notification, notifiable, &context))?;
 
-            messages.extend(message.map(|message| (context, message)));
+            if let Some(message) = message {
+                messages.push((context, message));
+            }
         }
+
         if !messages.is_empty() {
             deliveries.push((*notifiable, messages));
         }
@@ -930,8 +924,6 @@ mod sealed {
 
     /// A package channel's message with its route, which hides the channel's types.
     pub trait Outgoing: fmt::Debug + Send {
-        fn channel(&self) -> &'static str;
-
         fn send(self: Box<Self>) -> BoxFuture<'static, Result<()>>;
 
         fn queue(
@@ -943,7 +935,7 @@ mod sealed {
         ) -> BoxFuture<'static, Result<()>>;
 
         /// The message, for the fake, with a summary that lists it in assertion failures.
-        fn into_recorded(self: Box<Self>) -> (Arc<dyn Any + Send + Sync>, String);
+        fn into_recorded(self: Box<Self>) -> ChannelMessage;
     }
 
     struct Message<C: super::Channel> {
@@ -958,10 +950,6 @@ mod sealed {
     }
 
     impl<C: super::Channel> Outgoing for Message<C> {
-        fn channel(&self) -> &'static str {
-            C::NAME
-        }
-
         fn send(self: Box<Self>) -> BoxFuture<'static, Result<()>> {
             Box::pin(C::send(self.route, self.message))
         }
@@ -982,7 +970,7 @@ mod sealed {
             })
         }
 
-        fn into_recorded(self: Box<Self>) -> (Arc<dyn Any + Send + Sync>, String) {
+        fn into_recorded(self: Box<Self>) -> ChannelMessage {
             let summary = format!(
                 "{} to {}: {}",
                 C::NAME,
@@ -990,7 +978,24 @@ mod sealed {
                 serde_json::to_string(&self.message).unwrap_or_default(),
             );
 
-            (Arc::new(self.message), summary)
+            ChannelMessage {
+                channel: C::NAME,
+                message: Arc::new(self.message),
+                summary,
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    pub struct ChannelMessage {
+        pub channel: &'static str,
+        pub message: Arc<dyn Any + Send + Sync>,
+        pub summary: String,
+    }
+
+    impl fmt::Debug for ChannelMessage {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(&self.summary)
         }
     }
 

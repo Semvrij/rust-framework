@@ -111,6 +111,7 @@ pub(crate) async fn collect_step_stream_with_usage(
         if response.model.is_empty() {
             response.model = model.to_owned();
         }
+        response.drop_cut_off_tool_calls();
         return Ok(response);
     }
 
@@ -684,18 +685,23 @@ impl Registry {
         &self.inner.settings.default
     }
 
+    fn provider_config(&self, name: &str) -> Result<&ProviderConfig> {
+        self.inner
+            .settings
+            .provider(name)
+            .ok_or_else(|| Error::msg(format!("AI provider `{name}` isn't defined in `config::ai::Ai`")))
+    }
+
     pub(crate) fn resolve_embedding_target(
         &self,
         target: Option<&ProviderTarget>,
         model: Option<&str>,
     ) -> Result<ResolvedEmbeddingTarget> {
         let named = |name: &str| {
-            let config = self
-                .inner
-                .settings
-                .provider(name)
-                .ok_or_else(|| Error::msg(format!("AI provider `{name}` isn't defined in `config::ai::Ai`")))?;
-            Ok::<_, Error>((name.to_owned(), config, self.get_or_build_embedding(name, config)?))
+            let config = self.provider_config(name)?;
+            let provider =
+                get_or_build_capability(&self.inner.embedding_instances, name, config, build_embedding_provider)?;
+            Ok::<_, Error>((name.to_owned(), config, provider))
         };
         let (name, config, provider) = match target.map(|t| &t.0) {
             None => named(&self.inner.settings.default_embeddings)?,
@@ -735,29 +741,6 @@ impl Registry {
             default_dimensions: config.embedding_dimensions(),
             provider,
         })
-    }
-
-    fn get_or_build_embedding(&self, name: &str, config: &ProviderConfig) -> Result<Arc<dyn EmbeddingProvider>> {
-        if let Some(existing) = self
-            .inner
-            .embedding_instances
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(name)
-            .cloned()
-        {
-            return Ok(existing);
-        }
-
-        let built = build_embedding_provider(name, config)?;
-
-        let mut guard = self
-            .inner
-            .embedding_instances
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let entry = guard.entry(name.to_owned()).or_insert_with(|| Arc::clone(&built));
-        Ok(Arc::clone(entry))
     }
 
     pub(crate) fn resolve_classification_targets(
@@ -888,15 +871,9 @@ impl Registry {
         name: &str,
         model: Option<&str>,
     ) -> Result<Vec<ResolvedCapabilityTarget<P>>> {
-        let config = self
-            .inner
-            .settings
-            .provider(name)
-            .ok_or_else(|| Error::msg(format!("AI provider `{name}` isn't defined in `config::ai::Ai`")))?;
-
-        match config {
+        match self.provider_config(name)? {
             ProviderConfig::Failover(failover) => self.resolve_failover_capability(spec, &failover.providers, model),
-            _ => {
+            config => {
                 let provider = get_or_build_capability(spec.cache, name, config, spec.build)?;
                 Ok(vec![finish_capability_target(
                     spec,
@@ -950,10 +927,7 @@ impl Registry {
                 }
                 let mut resolved = Vec::with_capacity(list.len());
                 for (index, item) in list.iter().enumerate() {
-                    let item_model = match model {
-                        Some(Model::Named(_)) if index > 0 => None,
-                        other => other,
-                    };
+                    let item_model = failover_model(model, index);
                     let mut nested = Box::pin(self.resolve_target(Some(item), item_model)).await?;
                     resolved.append(&mut nested);
                 }
@@ -978,27 +952,18 @@ impl Registry {
     }
 
     async fn resolve_named(&self, provider_name: &str, model: Option<&Model>) -> Result<Vec<ResolvedTarget>> {
-        let config = self.inner.settings.provider(provider_name).ok_or_else(|| {
-            Error::msg(format!(
-                "AI provider `{provider_name}` isn't defined in `config::ai::Ai`"
-            ))
-        })?;
-
-        match config {
-            ProviderConfig::Failover(failover) => {
-                let mut targets = Vec::with_capacity(failover.providers.len());
-                for (index, target_name) in failover.providers.iter().enumerate() {
-                    // A named model applies to the first provider; tiers (`Cheapest`/`Smartest`) apply across all...
-                    let target_model = match model {
-                        Some(Model::Named(_)) if index > 0 => None,
-                        other => other,
-                    };
-                    targets.push(self.resolve_single(target_name, target_model).await?);
-                }
-                Ok(targets)
-            }
+        match self.provider_config(provider_name)? {
+            ProviderConfig::Failover(failover) => self.resolve_failover(&failover.providers, model).await,
             _ => Ok(vec![self.resolve_single(provider_name, model).await?]),
         }
+    }
+
+    async fn resolve_failover(&self, providers: &[String], model: Option<&Model>) -> Result<Vec<ResolvedTarget>> {
+        let mut targets = Vec::with_capacity(providers.len());
+        for (index, name) in providers.iter().enumerate() {
+            targets.push(self.resolve_single(name, failover_model(model, index)).await?);
+        }
+        Ok(targets)
     }
 
     async fn resolve_ephemeral_config(
@@ -1013,15 +978,7 @@ impl Registry {
                     "runtime AI failover list must contain at least one provider",
                 ));
             }
-            let mut targets = Vec::with_capacity(failover.providers.len());
-            for (index, target_name) in failover.providers.iter().enumerate() {
-                let target_model = match model {
-                    Some(Model::Named(_)) if index > 0 => None,
-                    other => other,
-                };
-                targets.push(self.resolve_single(target_name, target_model).await?);
-            }
-            return Ok(targets);
+            return self.resolve_failover(&failover.providers, model).await;
         }
 
         let name = name_override.unwrap_or_else(|| config.driver());
@@ -1035,12 +992,7 @@ impl Registry {
     }
 
     pub(crate) async fn resolve_single(&self, provider_name: &str, model: Option<&Model>) -> Result<ResolvedTarget> {
-        let config = self.inner.settings.provider(provider_name).ok_or_else(|| {
-            Error::msg(format!(
-                "AI provider `{provider_name}` isn't defined in `config::ai::Ai`"
-            ))
-        })?;
-
+        let config = self.provider_config(provider_name)?;
         let resolved_model = config.resolve_model(model).unwrap_or_else(|| "default".to_owned());
         let provider = self.get_or_build(provider_name, config).await?;
 
@@ -1116,6 +1068,14 @@ impl Registry {
         };
 
         factory(container, definition).await
+    }
+}
+
+fn failover_model(model: Option<&Model>, index: usize) -> Option<&Model> {
+    // A named model applies only to the first provider. Each provider resolves a tier for itself...
+    match model {
+        Some(Model::Named(_)) if index > 0 => None,
+        _ => model,
     }
 }
 

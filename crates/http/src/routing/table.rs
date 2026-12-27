@@ -831,10 +831,11 @@ fn identity(route: &Route) -> Arc<RouteIdentity> {
 }
 
 fn compile_route<B: BoundaryLayer>(route: &Route, middleware: &MiddlewareConfig, serving: &Serving<B>) -> MethodRouter {
-    let identity = identity(route);
-
     let group_middleware = group_middleware(route, middleware);
-    let limits = route.middleware.limits().or(group_middleware.limits());
+    let current_route = WithCurrentRoute {
+        route: identity(route),
+        limits: route.middleware.limits().or(group_middleware.limits()),
+    };
     let is_fallback = matches!(route.target, Target::Fallback(_));
 
     // Without group or route middleware, as API routes usually are, one `route_layer` holds all three...
@@ -842,10 +843,7 @@ fn compile_route<B: BoundaryLayer>(route: &Route, middleware: &MiddlewareConfig,
     if route.middleware.is_empty() && group_middleware.is_empty() && !is_fallback {
         return route.handler.clone().route_layer(
             tower::ServiceBuilder::new()
-                .layer(WithCurrentRoute {
-                    route: identity,
-                    limits,
-                })
+                .layer(current_route)
                 .layer(serving.leaf_boundary.clone())
                 .layer(limits::Enforce)
                 .into_inner(),
@@ -856,10 +854,6 @@ fn compile_route<B: BoundaryLayer>(route: &Route, middleware: &MiddlewareConfig,
     let handler = route.handler.clone().layer(limits::Enforce);
     let handler = route.middleware.apply_to_route(boundary(handler), &boundary);
     let handler = group_middleware.apply_to_route(handler, &boundary);
-    let current_route = WithCurrentRoute {
-        route: identity,
-        limits,
-    };
 
     // A fallback's other methods skip its middleware but keep its route, so a `404` under the API...
     // prefix renders as JSON...

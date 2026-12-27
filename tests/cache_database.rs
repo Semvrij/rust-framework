@@ -167,8 +167,38 @@ async fn store_contract(app: &Application) -> laravel::Result<()> {
     );
     cache.lock("shared", MINUTE).force_release().await?;
 
+    long_key_contract(&cache).await?;
     prune_contract(app, &cache).await?;
     app.travel_back();
+    Ok(())
+}
+
+async fn long_key_contract(cache: &Repository) -> laravel::Result<()> {
+    let prefix = "k".repeat(260);
+    let first = format!("{prefix}:one");
+    let second = format!("{prefix}:two");
+
+    let first_lock = cache.lock(&first, MINUTE);
+    let second_lock = cache.lock(&second, MINUTE);
+    assert!(first_lock.acquire().await?);
+    assert!(first_lock.is_owned().await?);
+    assert!(
+        second_lock.acquire().await?,
+        "long locks sharing a 255-character prefix must not collide"
+    );
+    assert!(first_lock.release().await?);
+    assert!(second_lock.release().await?);
+    assert!(first_lock.acquire().await?);
+    assert!(first_lock.release().await?);
+
+    assert!(cache.add(&first, 1_i64, MINUTE).await?);
+    assert!(cache.add(&second, 2_i64, MINUTE).await?);
+    assert_eq!(cache.get::<i64>(&first).await?, Some(1));
+    assert_eq!(cache.get::<i64>(&second).await?, Some(2));
+    assert_eq!(cache.many::<i64>([&first, &second]).await?, vec![Some(1), Some(2)]);
+    assert_eq!(cache.increment(&first, 4).await?, Some(5));
+    assert!(cache.forget(&first).await?);
+    assert!(cache.forget(&second).await?);
     Ok(())
 }
 

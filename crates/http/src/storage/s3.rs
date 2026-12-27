@@ -1,10 +1,14 @@
-use super::bucket::{Bucket, Head, ListPage, Object, Range, backend, invalid_response, refused_delete};
+use super::bucket::{
+    Bucket, Head, ListPage, MAX_SERVER_SIDE_COPY_SIZE, Object, Range, backend, invalid_response, refused_delete,
+    should_stream_copy,
+};
 use super::{Metadata, error};
 use crate::config::filesystems::S3Disk;
 use crate::{Error, Result};
 use aws_sdk_s3::{
     Client,
     config::{Credentials, Region, timeout::TimeoutConfig},
+    error::ProvideErrorMetadata,
     operation::put_object::builders::PutObjectFluentBuilder,
     primitives::{ByteStream as AwsStream, DateTime},
     types::{CompletedMultipartUpload, CompletedPart, Delete, ObjectIdentifier},
@@ -165,9 +169,10 @@ impl S3 {
         if self.config.endpoint != source.config.endpoint || self.config.region != source.config.region {
             return Ok(false);
         }
-        if source.metadata(path).await?.size > 5 * 1024 * 1024 * 1024 {
+        if source.metadata(path).await?.size > MAX_SERVER_SIDE_COPY_SIZE {
             return Ok(false);
         }
+
         let key = super::web::encode(&source.key(path));
         let request = self
             .client()
@@ -178,17 +183,8 @@ impl S3 {
             .copy_source(format!("{}/{key}", source.config.bucket));
         match with_write_options!(request, self.config).send().await {
             Ok(_) => Ok(true),
-            Err(error) => {
-                use aws_sdk_s3::error::ProvideErrorMetadata;
-                if error
-                    .as_service_error()
-                    .is_some_and(|error| matches!(error.code(), Some("AccessDenied" | "NotImplemented")))
-                {
-                    Ok(false)
-                } else {
-                    Err(backend(error))
-                }
-            }
+            Err(error) if should_stream_copy(error.as_service_error().and_then(|e| e.code())) => Ok(false),
+            Err(error) => Err(backend(error)),
         }
     }
 

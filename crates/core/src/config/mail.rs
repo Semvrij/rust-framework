@@ -321,19 +321,10 @@ impl Ses {
     /// | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` | `credentials`, when both the key and the secret are set |
     /// | `SES_CONFIGURATION_SET` | `configuration_set` |
     pub fn from_env(env: &Env) -> Self {
-        let credentials = env
-            .get::<String>("AWS_ACCESS_KEY_ID")
-            .zip(env.get::<String>("AWS_SECRET_ACCESS_KEY"))
-            .map(|(key, secret)| AwsCredentials {
-                key,
-                secret,
-                token: env.get("AWS_SESSION_TOKEN"),
-            });
-
         Self {
             region: env.get("AWS_DEFAULT_REGION"),
             endpoint: env.get("AWS_ENDPOINT_URL_SESV2"),
-            credentials,
+            credentials: AwsCredentials::from_env(env),
             configuration_set: env.get("SES_CONFIGURATION_SET"),
         }
     }
@@ -356,11 +347,7 @@ impl Ses {
     /// finds.
     #[must_use]
     pub fn credentials(mut self, key: impl Into<String>, secret: impl Into<String>) -> Self {
-        self.credentials = Some(AwsCredentials {
-            key: key.into(),
-            secret: secret.into(),
-            token: None,
-        });
+        self.credentials = Some(AwsCredentials::new(key, secret));
         self
     }
 

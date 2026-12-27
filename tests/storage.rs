@@ -1,6 +1,6 @@
 use bytes::Bytes;
 use futures_util::{StreamExt, TryStreamExt};
-use laravel::config::filesystems::{Filesystems, LocalDisk, ReadThroughDisk};
+use laravel::config::filesystems::{DiskConfig, Filesystems, LocalDisk, ReadThroughDisk};
 use laravel::storage::{DeleteFailed, Disk, InvalidPath, NotFound, StorageManager, TooLarge};
 
 fn application() -> laravel::Application {
@@ -10,10 +10,17 @@ fn application() -> laravel::Application {
 }
 
 fn fixture() -> (tempfile::TempDir, StorageManager) {
+    read_through_fixture(LocalDisk::new("primary"), LocalDisk::new("fallback"))
+}
+
+fn read_through_fixture(
+    primary: impl Into<DiskConfig>,
+    fallback: impl Into<DiskConfig>,
+) -> (tempfile::TempDir, StorageManager) {
     let root = tempfile::tempdir().unwrap();
     let mut config = Filesystems::default();
-    config.add_disk("primary", LocalDisk::new("primary"));
-    config.add_disk("fallback", LocalDisk::new("fallback"));
+    config.add_disk("primary", primary);
+    config.add_disk("fallback", fallback);
     config.add_disk("through", ReadThroughDisk::new("primary", "fallback"));
     config.add_disk(
         "no-copy",
@@ -766,7 +773,7 @@ mod bucket_protocol {
         response::Response,
     };
     use http::{Method, StatusCode, header};
-    use laravel::config::filesystems::{DiskConfig, LaravelCloudDisk};
+    use laravel::config::filesystems::LaravelCloudDisk;
     use std::sync::{Arc, Mutex};
 
     /// The drivers that speak S3's protocol, which each test runs against.
@@ -995,13 +1002,9 @@ mod bucket_protocol {
         _app: laravel::Application,
     ) {
         for &driver in DRIVERS {
-            let root = tempfile::tempdir().unwrap();
             let server = Server::start().await;
-            let mut config = Filesystems::default();
-            config.add_disk("primary", LocalDisk::new("primary"));
-            config.add_disk("fallback", driver.config(&server.url, "fallback"));
-            config.add_disk("through", ReadThroughDisk::new("primary", "fallback"));
-            let manager = StorageManager::new(&config, root.path());
+            let (_root, manager) =
+                read_through_fixture(LocalDisk::new("primary"), driver.config(&server.url, "fallback"));
             let primary = manager.disk("primary").unwrap();
             let paths = ["reports/q1 & q2.csv", "reports/q3.csv"];
             for path in paths {
@@ -1088,13 +1091,9 @@ mod bucket_protocol {
     #[laravel::test(app = crate::storage::application)]
     async fn read_through_primary_hits_use_a_single_request(_app: laravel::Application) {
         for &driver in DRIVERS {
-            let root = tempfile::tempdir().unwrap();
             let server = Server::start().await;
-            let mut config = Filesystems::default();
-            config.add_disk("primary", driver.config(&server.url, "primary"));
-            config.add_disk("fallback", LocalDisk::new("fallback"));
-            config.add_disk("through", ReadThroughDisk::new("primary", "fallback"));
-            let manager = StorageManager::new(&config, root.path());
+            let (_root, manager) =
+                read_through_fixture(driver.config(&server.url, "primary"), LocalDisk::new("fallback"));
             let through = manager.disk("through").unwrap();
 
             assert_eq!(through.metadata("file").await.unwrap().size, 7);
@@ -1115,13 +1114,9 @@ mod bucket_protocol {
     #[laravel::test(app = crate::storage::application)]
     async fn read_error_on_existing_primary_never_reads_fallback(_app: laravel::Application) {
         for &driver in DRIVERS {
-            let root = tempfile::tempdir().unwrap();
             let server = Server::start().await;
-            let mut config = Filesystems::default();
-            config.add_disk("primary", driver.config(&server.url, "primary"));
-            config.add_disk("fallback", LocalDisk::new("fallback"));
-            config.add_disk("through", ReadThroughDisk::new("primary", "fallback"));
-            let manager = StorageManager::new(&config, root.path());
+            let (_root, manager) =
+                read_through_fixture(driver.config(&server.url, "primary"), LocalDisk::new("fallback"));
             manager
                 .disk("fallback")
                 .unwrap()

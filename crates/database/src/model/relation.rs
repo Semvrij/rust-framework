@@ -1090,20 +1090,11 @@ pub(super) async fn load_all<M>(
 #[doc(hidden)]
 #[track_caller]
 pub fn __load<M: Model>(models: &mut [M], relations: impl IntoEager<M>) -> BoxFuture<'_, Result<()>> {
-    load_list(models, relations.__with(__query::<M>()), false)
-}
-
-/// A list or a nested load can combine models from several connections. Group references
-/// without changing the order of the models in the caller's list.
-pub(super) fn by_connection<'a, 'b, M: Model>(
-    models: &'a mut [&'b mut M],
-) -> impl Iterator<Item = &'a mut [&'b mut M]> {
-    models.sort_by(|a, b| a.__connection().name().cmp(&b.__connection().name()));
-    models.chunk_by_mut(|a, b| a.__connection().name() == b.__connection().name())
+    load_list(models, relations.__with(__query::<M>()))
 }
 
 #[track_caller]
-fn load_list<M: Model>(models: &mut [M], query: Builder<M>, missing: bool) -> BoxFuture<'_, Result<()>> {
+fn load_list<M: Model>(models: &mut [M], query: Builder<M>) -> BoxFuture<'_, Result<()>> {
     let location = Location::caller();
     let use_write_connection = query.uses_write_connection();
     let loaders = query.eager;
@@ -1111,15 +1102,32 @@ fn load_list<M: Model>(models: &mut [M], query: Builder<M>, missing: bool) -> Bo
         let mut parents: Vec<_> = models.iter_mut().collect();
         for group in by_connection(&mut parents) {
             for loader in &loaders {
-                if missing {
-                    loader.load_missing(group, location).await?;
-                } else {
-                    loader.load(group, use_write_connection, location).await?;
-                }
+                loader.load(group, use_write_connection, location).await?;
             }
         }
         Ok(())
     })
+}
+
+pub(super) async fn load_missing<M: Model>(
+    loaders: &[Arc<dyn Loader<M>>],
+    mut models: Vec<&mut M>,
+    location: &'static Location<'static>,
+) -> Result<()> {
+    for group in by_connection(&mut models) {
+        for loader in loaders {
+            loader.load_missing(group, location).await?;
+        }
+    }
+
+    Ok(())
+}
+
+/// A list or a nested load can combine models from several connections. Group references
+/// without changing the order of the models in the caller's list.
+fn by_connection<'a, 'b, M: Model>(models: &'a mut [&'b mut M]) -> impl Iterator<Item = &'a mut [&'b mut M]> {
+    models.sort_by(|a, b| a.__connection().name().cmp(&b.__connection().name()));
+    models.chunk_by_mut(|a, b| a.__connection().name() == b.__connection().name())
 }
 
 /// Methods on a list of models, such as the `Vec` that a query returns, which read the models'
@@ -1295,17 +1303,19 @@ impl<M: Model> ModelList<M> for [M] {
 
     #[track_caller]
     fn load_missing(&mut self, relations: impl IntoEager<M>) -> BoxFuture<'_, Result<()>> {
-        load_list(self, relations.__with(__query::<M>()), true)
+        let location = Location::caller();
+        let loaders = relations.__with(__query::<M>()).eager;
+        Box::pin(async move { load_missing(&loaders, self.iter_mut().collect(), location).await })
     }
 
     #[track_caller]
     fn load_count(&mut self, relations: impl IntoCount<M>) -> BoxFuture<'_, Result<()>> {
-        load_list(self, __query::<M>().with_count(relations), false)
+        load_list(self, __query::<M>().with_count(relations))
     }
 
     #[track_caller]
     fn load_exists(&mut self, relations: impl IntoCount<M>) -> BoxFuture<'_, Result<()>> {
-        load_list(self, __query::<M>().with_exists(relations), false)
+        load_list(self, __query::<M>().with_exists(relations))
     }
 
     #[track_caller]
@@ -1315,7 +1325,7 @@ impl<M: Model> ModelList<M> for [M] {
         C: QueryTable<R::Related>,
         T: Numeric,
     {
-        load_list(self, __query::<M>().with_sum(relation, column), false)
+        load_list(self, __query::<M>().with_sum(relation, column))
     }
 
     #[track_caller]
@@ -1325,7 +1335,7 @@ impl<M: Model> ModelList<M> for [M] {
         C: QueryTable<R::Related>,
         T: Ordered,
     {
-        load_list(self, __query::<M>().with_max(relation, column), false)
+        load_list(self, __query::<M>().with_max(relation, column))
     }
 
     #[track_caller]
@@ -1335,7 +1345,7 @@ impl<M: Model> ModelList<M> for [M] {
         C: QueryTable<R::Related>,
         T: Ordered,
     {
-        load_list(self, __query::<M>().with_min(relation, column), false)
+        load_list(self, __query::<M>().with_min(relation, column))
     }
 
     #[track_caller]
@@ -1345,7 +1355,7 @@ impl<M: Model> ModelList<M> for [M] {
         C: QueryTable<R::Related>,
         T: Numeric,
     {
-        load_list(self, __query::<M>().with_avg(relation, column), false)
+        load_list(self, __query::<M>().with_avg(relation, column))
     }
 }
 
@@ -2599,7 +2609,7 @@ where
                 AggregateOutcome::Exists(found) => {
                     for parent in parents {
                         let exists = (self.parent_key)(parent).is_some() && found;
-                        Aggregate::put_exists((self.field)(parent).aggregates_mut(), exists);
+                        (self.field)(parent).aggregates_mut().exists = Some(exists);
                     }
                     return Ok(());
                 }
@@ -2616,7 +2626,7 @@ where
         for parent in parents {
             let row = (self.parent_key)(parent).and_then(|key| rows.get(key));
             aggregate
-                .put((self.field)(parent).aggregates_mut(), row)
+                .put_from((self.field)(parent).aggregates_mut(), row, AGGREGATE)
                 .map_err(|error| error.at(location))?;
         }
 
@@ -2731,8 +2741,7 @@ where
         location: &'static Location<'static>,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            // The nested relations load into the related models that were already loaded too, so...
-            // they load after this relation, into every related model...
+            // Load nested relations last so they reach previously loaded models too...
             let nested = std::mem::take(&mut query.eager);
             let mut missing = self.lacking(parents, |field| field.loaded_mut().is_some());
             self.load_into(&mut missing, query, location).await?;
@@ -2740,18 +2749,12 @@ where
                 return Ok(());
             }
 
-            let mut related: Vec<&mut N> = parents
+            let related = parents
                 .iter_mut()
                 .filter_map(|parent| (self.field)(parent).loaded_mut())
                 .flatten()
                 .collect();
-            for group in by_connection(&mut related) {
-                for loader in &nested {
-                    loader.load_missing(group, location).await?;
-                }
-            }
-
-            Ok(())
+            load_missing(&nested, related, location).await
         })
     }
 

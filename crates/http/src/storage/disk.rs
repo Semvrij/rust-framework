@@ -325,7 +325,7 @@ impl Disk {
     /// On a local disk, panics outside an application context.
     #[track_caller]
     pub fn get(&self, path: &str) -> impl Future<Output = Result<Bytes>> + Send {
-        crate::error::returned_here(async move { self.get_with_limit(path, 8 * 1024 * 1024).await })
+        self.get_with_limit(path, 8 * 1024 * 1024)
     }
 
     /// Reads a file of up to `limit` bytes into memory. The limit also applies to the bytes
@@ -682,14 +682,14 @@ impl Disk {
     #[track_caller]
     pub fn copy(&self, path: &str, destination: &str) -> impl Future<Output = Result<()>> + Send {
         crate::error::returned_here(async move {
-            if let Backend::ReadThrough { primary, fallback, .. } = &*self.0 {
-                if primary.exists(path).await? {
-                    Box::pin(primary.copy(path, destination)).await
-                } else {
-                    fallback.copy_to_disk_as(primary, path, destination).await
-                }
+            let Backend::ReadThrough { primary, fallback, .. } = &*self.0 else {
+                return self.copy_to_disk_as(self, path, destination).await;
+            };
+
+            if primary.exists(path).await? {
+                Box::pin(primary.copy(path, destination)).await
             } else {
-                self.copy_to_disk_as(self, path, destination).await
+                fallback.copy_to_disk_as(primary, path, destination).await
             }
         })
     }
@@ -708,27 +708,29 @@ impl Disk {
     #[track_caller]
     pub fn move_to(&self, path: &str, destination: &str) -> impl Future<Output = Result<()>> + Send {
         crate::error::returned_here(async move {
-            if let Backend::ReadThrough { primary, fallback, .. } = &*self.0 {
-                let path = normalize(path, false)?;
-                let destination = normalize(destination, false)?;
-                if self
-                    .deletes_destination(&path, primary.write_store(), &destination)
-                    .await?
-                {
-                    return Err(error::invalid_path(&destination, "can't move a file onto itself"));
-                }
-                if primary.exists(&path).await? {
-                    Box::pin(primary.move_to(&path, &destination)).await?;
-                } else {
-                    fallback.copy_to_disk_as(primary, &path, &destination).await?;
-                }
-                if fallback.exists(&path).await? {
-                    fallback.delete(&path).await?;
-                }
-                Ok(())
-            } else {
-                self.move_to_disk_as(self, path, destination).await
+            let Backend::ReadThrough { primary, fallback, .. } = &*self.0 else {
+                return self.move_to_disk_as(self, path, destination).await;
+            };
+
+            let path = normalize(path, false)?;
+            let destination = normalize(destination, false)?;
+            if self
+                .deletes_destination(&path, primary.write_store(), &destination)
+                .await?
+            {
+                return Err(error::invalid_path(&destination, "can't move a file onto itself"));
             }
+
+            if primary.exists(&path).await? {
+                Box::pin(primary.move_to(&path, &destination)).await?;
+            } else {
+                fallback.copy_to_disk_as(primary, &path, &destination).await?;
+            }
+            if fallback.exists(&path).await? {
+                fallback.delete(&path).await?;
+            }
+
+            Ok(())
         })
     }
 
@@ -753,7 +755,7 @@ impl Disk {
     /// On a local disk, panics outside an application context.
     #[track_caller]
     pub fn copy_to_disk(&self, destination: &Disk, path: &str) -> impl Future<Output = Result<()>> + Send {
-        crate::error::returned_here(async move { self.copy_to_disk_as(destination, path, path).await })
+        self.copy_to_disk_as(destination, path, path)
     }
 
     /// Copies a file to `destination_path` on another disk. Between S3 disks, S3 copies the object
@@ -775,7 +777,7 @@ impl Disk {
         path: &str,
         destination_path: &str,
     ) -> impl Future<Output = Result<()>> + Send {
-        crate::error::returned_here(async move { self.transfer(destination, path, destination_path, false).await })
+        crate::error::returned_here(self.transfer(destination, path, destination_path, false))
     }
 
     /// Moves a file to the same path on another disk, then deletes the original. Use
@@ -791,7 +793,7 @@ impl Disk {
     /// On a local disk, panics outside an application context.
     #[track_caller]
     pub fn move_to_disk(&self, destination: &Disk, path: &str) -> impl Future<Output = Result<()>> + Send {
-        crate::error::returned_here(async move { self.move_to_disk_as(destination, path, path).await })
+        self.move_to_disk_as(destination, path, path)
     }
 
     /// Moves a file to `destination_path` on another disk, then deletes the original. A move
@@ -814,7 +816,7 @@ impl Disk {
         path: &str,
         destination_path: &str,
     ) -> impl Future<Output = Result<()>> + Send {
-        crate::error::returned_here(async move { self.transfer(destination, path, destination_path, true).await })
+        crate::error::returned_here(self.transfer(destination, path, destination_path, true))
     }
 
     async fn transfer(&self, destination: &Disk, path: &str, destination_path: &str, delete: bool) -> Result<()> {
@@ -835,14 +837,7 @@ impl Disk {
                 "can't transfer a file onto itself",
             ));
         }
-        if let Backend::Store(source) = &*self.0
-            && destination_store.copy_from(source, &path, &destination_path).await?
-        {
-            if delete {
-                self.delete(&path).await?;
-            }
-            return Ok(());
-        }
+
         if delete
             && let (Backend::Store(Store::Local(source)), Store::Local(target)) = (&*self.0, destination_store)
             && source.same_root(target).await?
@@ -850,11 +845,20 @@ impl Disk {
         {
             return Ok(());
         }
-        let read = self.read_stream(&path).await?;
-        destination.write_boxed(&destination_path, read.stream).await?;
+
+        let copied = match &*self.0 {
+            Backend::Store(source) => destination_store.copy_from(source, &path, &destination_path).await?,
+            Backend::ReadThrough { .. } => false,
+        };
+        if !copied {
+            let read = self.read_stream(&path).await?;
+            destination.write_boxed(&destination_path, read.stream).await?;
+        }
+
         if delete {
             self.delete(&path).await?;
         }
+
         Ok(())
     }
 
@@ -980,19 +984,15 @@ impl Disk {
 
     /// The store that holds a file now: a read-through disk's primary when the primary has the
     /// file, or else its fallback.
-    pub(crate) fn read_store<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<&'a Store>> {
-        Box::pin(async move {
-            match &*self.0 {
-                Backend::Store(store) => Ok(store),
-                Backend::ReadThrough { primary, fallback, .. } => {
-                    if primary.exists(path).await? {
-                        primary.read_store(path).await
-                    } else {
-                        fallback.read_store(path).await
-                    }
-                }
-            }
-        })
+    pub(crate) async fn read_store(&self, path: &str) -> Result<&Store> {
+        let mut disk = self;
+        loop {
+            disk = match &*disk.0 {
+                Backend::Store(store) => return Ok(store),
+                Backend::ReadThrough { primary, .. } if primary.exists(path).await? => primary,
+                Backend::ReadThrough { fallback, .. } => fallback,
+            };
+        }
     }
 
     fn deletes_destination<'a>(

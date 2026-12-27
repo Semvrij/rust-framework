@@ -175,19 +175,17 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
             embeds.push(embed);
             continue;
         }
-        match Relation::of(field, &item.ident, serde)? {
-            Some(relation) => {
-                not_a_column(mark)?;
-                relations.push(relation);
-            }
-            None => {
-                if let Some(mark) = mark {
-                    marks.push((columns.len(), mark));
-                }
-                order.push(Part::Column(columns.len()));
-                columns.push(Column::of(field)?);
-            }
+        if let Some(relation) = Relation::of(field, &item.ident, serde)? {
+            not_a_column(mark)?;
+            relations.push(relation);
+            continue;
         }
+
+        if let Some(mark) = mark {
+            marks.push((columns.len(), mark));
+        }
+        order.push(Part::Column(columns.len()));
+        columns.push(Column::of(field)?);
     }
     fields.named.push(Field::parse_named.parse2(quote! {
         #[doc(hidden)]
@@ -402,7 +400,7 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
         .collect();
     let (replicated, replicated_names): (Vec<&Ident>, Vec<TokenStream>) = columns
         .iter()
-        .filter(|column| column.ident != key.ident && column.ident != "created_at" && column.ident != "updated_at")
+        .filter(|column| column.ident != key.ident && !column.is_timestamp())
         .map(|column| {
             let name = &column.name;
             (&column.ident, quote!(#name))
@@ -503,23 +501,9 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
                 #field => (&#route_field::Field(Self::#ident)).param(#field, self),
             }
         });
-    let constants = columns.iter().map(|Column { ident, ty, name, .. }| {
-        let lint = ident.unraw().to_string().chars().any(char::is_lowercase).then(
-            || quote!(#[expect(non_upper_case_globals, reason = "a column's constant is named after its field")]),
-        );
-        let doc = format!("The `{}` column.", name.value());
-        quote_spanned! {ty.span()=>
-            #[doc = #doc]
-            #lint
-            #vis const #ident: ::laravel::model::Column<Self, #ty> =
-                ::laravel::model::Column::__new(
-                    #table,
-                    #name,
-                    |__laravel_model| &__laravel_model.#ident,
-                    |__laravel_model| &mut __laravel_model.#ident,
-                );
-        }
-    });
+    let constants = columns
+        .iter()
+        .map(|column| column.constant(vis, &table, format!("The `{}` column.", column.name.value())));
 
     let embedded = embeds.iter().map(|embed| {
         let Embed { ident, ty, .. } = embed;
@@ -1078,15 +1062,37 @@ impl Column {
         })
     }
 
-    /// Whether a create must give the column a value: it isn't an `Option`, a `#[default]`
-    /// column, the key, or a timestamp.
-    fn required(&self, key: &Self) -> bool {
-        !self.optional
-            && !self.default
-            && self.ident != key.ident
-            && self.ident != "created_at"
-            && self.ident != "updated_at"
+    pub(crate) fn constant(&self, vis: &syn::Visibility, table: &LitStr, doc: String) -> TokenStream {
+        let Self { ident, ty, name, .. } = self;
+        let lint = column_lint(ident);
+        quote_spanned! {ty.span()=>
+            #[doc = #doc]
+            #lint
+            #vis const #ident: ::laravel::model::Column<Self, #ty> = ::laravel::model::Column::__new(
+                #table,
+                #name,
+                |__laravel_row| &__laravel_row.#ident,
+                |__laravel_row| &mut __laravel_row.#ident,
+            );
+        }
     }
+
+    pub(crate) fn is_timestamp(&self) -> bool {
+        self.ident == "created_at" || self.ident == "updated_at"
+    }
+
+    fn required(&self, key: &Self) -> bool {
+        !self.optional && !self.default && self.ident != key.ident && !self.is_timestamp()
+    }
+}
+
+pub(crate) fn column_lint(ident: &Ident) -> Option<TokenStream> {
+    ident
+        .unraw()
+        .to_string()
+        .chars()
+        .any(char::is_lowercase)
+        .then(|| quote!(#[expect(non_upper_case_globals, reason = "a column's constant is named after its field")]))
 }
 
 /// For `create!`'s compile-time check, each required column with the fields that set it: its own,

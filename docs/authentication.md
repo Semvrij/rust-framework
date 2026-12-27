@@ -285,23 +285,23 @@ On PostgreSQL and SQLite, text comparisons are case-sensitive, so `Taylor@exampl
 <a name="handling-a-failed-login-yourself"></a>
 ### Handling a failed login yourself
 
-If you want to handle a failed login yourself, call `validate` before `login`. The `validate` method returns the user if the email and password match, or `None` if they don't. It doesn't sign the user in.
+If you want to handle a failed login yourself, call `validate` before `login`. The `validate` method returns the matching user without signing them in. If the email and password don't match, it returns an `InvalidCredentials` validation error.
 
 Since `login` signs the user in immediately, call `with_two_factor()` to ask for a code if they've enabled [two-factor authentication](two-factor-authentication.md).
 
 For example, suppose your `users` table has a nullable `suspended_at` column. This handler for the `Login` form [above](#attempting-a-login) logs failed attempts and informs suspended users why their account is locked:
 
 ```rust
-use laravel::auth::Auth;
+use laravel::auth::{Auth, InvalidCredentials};
 use laravel::prelude::*;
 use laravel::validation::invalid;
 
 pub async fn login(auth: Auth<User>, form: Valid<Login>) -> laravel::Result<Redirect> {
-    let Some(user) = auth.validate(&form.email, &form.password).await? else {
-        tracing::info!(email = form.email, "failed login");
-
-        invalid!(email => "These credentials do not match our records.");
-    };
+    let user = auth.validate(&form.email, &form.password).await.inspect_err(|error| {
+        if error.is::<InvalidCredentials>() {
+            tracing::info!(email = form.email, "failed login");
+        }
+    })?;
 
     if user.suspended_at.is_some() {
         invalid!(email => "This account has been suspended.");

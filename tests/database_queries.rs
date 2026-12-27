@@ -444,24 +444,7 @@ async fn cursors_restore_context_and_release_leases_on_drop_and_error() -> larav
 #[tokio::test]
 async fn escaped_literals_round_trip_and_reject_values_sql_cannot_represent() -> laravel::Result<()> {
     let connection = connection()?;
-    let text = "O'Reilly\\雪'); SELECT 999; --";
-    let literal = connection.escape(text)?;
-    assert_eq!(
-        connection
-            .query(AssertSqlSafe(format!("SELECT {}", literal.as_str())))
-            .scalar::<String>()
-            .await?,
-        Some(text.into())
-    );
-    let bytes = vec![0, 39, 92, 255];
-    let literal = connection.escape(bytes.clone())?;
-    assert_eq!(
-        connection
-            .query(AssertSqlSafe(format!("SELECT {}", literal.as_str())))
-            .scalar::<Vec<u8>>()
-            .await?,
-        Some(bytes)
-    );
+    assert_literal_round_trips(&connection).await?;
     assert_eq!(connection.escape(None::<i64>)?.as_str(), "NULL");
     for literal in [connection.escape(-7_i64)?, connection.escape(-7.0_f64)?] {
         let sql = format!("SELECT CAST(10-{} AS INTEGER)", literal.as_str());
@@ -474,6 +457,29 @@ async fn escaped_literals_round_trip_and_reject_values_sql_cannot_represent() ->
     }
     assert!(connection.escape(f64::NAN).is_err());
     assert!(connection.escape("contains\0nul").is_err());
+    Ok(())
+}
+
+async fn assert_literal_round_trips(connection: &Connection) -> laravel::Result<()> {
+    let text = "O'Reilly\\雪'); SELECT 999; --";
+    let literal = connection.escape(text)?;
+    assert_eq!(
+        connection
+            .query(AssertSqlSafe(format!("SELECT {}", literal.as_str())))
+            .scalar::<String>()
+            .await?,
+        Some(text.into())
+    );
+
+    let bytes = vec![0, 39, 92, 255];
+    let literal = connection.escape(bytes.clone())?;
+    assert_eq!(
+        connection
+            .query(AssertSqlSafe(format!("SELECT {}", literal.as_str())))
+            .scalar::<Vec<u8>>()
+            .await?,
+        Some(bytes)
+    );
     Ok(())
 }
 
@@ -735,24 +741,8 @@ async fn postgres_retries_pooled_queries_once_and_preserves_session_settings() -
         connection.query("SHOW TimeZone").scalar::<String>().await?.as_deref(),
         Some("Asia/Tokyo")
     );
-    let text = "O'Reilly\\雪'); SELECT 999; --";
-    let literal = connection.escape(text)?;
-    assert_eq!(
-        connection
-            .query(AssertSqlSafe(format!("SELECT {}", literal.as_str())))
-            .scalar::<String>()
-            .await?,
-        Some(text.into())
-    );
-    let bytes = vec![0, 39, 92, 255];
-    let literal = connection.escape(bytes.clone())?;
-    assert_eq!(
-        connection
-            .query(AssertSqlSafe(format!("SELECT {}", literal.as_str())))
-            .scalar::<Vec<u8>>()
-            .await?,
-        Some(bytes)
-    );
+    assert_literal_round_trips(&connection).await?;
+
     connection
         .query("ALTER SEQUENCE laravel_disconnect_sequence RESTART WITH 1")
         .statement()
@@ -824,15 +814,8 @@ async fn mysql_stored_procedures_preserve_all_groups_and_literals_ignore_sql_mod
             .as_deref(),
         Some("+09:00")
     );
-    let text = "O'Reilly\\雪'); SELECT 999; --";
-    let literal = connection.escape(text)?;
-    assert_eq!(
-        connection
-            .query(AssertSqlSafe(format!("SELECT {}", literal.as_str())))
-            .scalar::<String>()
-            .await?,
-        Some(text.into())
-    );
+    assert_literal_round_trips(&connection).await?;
+
     connection
         .query(
             "DROP TABLE IF EXISTS laravel_collated;
@@ -853,15 +836,6 @@ async fn mysql_stored_procedures_preserve_all_groups_and_literals_ignore_sql_mod
             .as_deref(),
         Some("Taylor"),
         "text literals take the column's collation"
-    );
-    let bytes = vec![0, 39, 92, 255];
-    let literal = connection.escape(bytes.clone())?;
-    assert_eq!(
-        connection
-            .query(AssertSqlSafe(format!("SELECT {}", literal.as_str())))
-            .scalar::<Vec<u8>>()
-            .await?,
-        Some(bytes)
     );
     connection
         .query("DROP PROCEDURE laravel_result_groups; DROP TABLE laravel_collated")

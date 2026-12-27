@@ -649,7 +649,7 @@ impl CommandsInternals for Commands {
             }
         };
 
-        console.set_verbosity(Verbosity::from_matches(&matches));
+        console.apply_verbosity(&matches);
 
         if matches.get_flag("no-interaction") {
             console.disable_interaction();
@@ -685,6 +685,55 @@ impl CommandsInternals for Commands {
             .run((registered.run)(&name, matches, console))
             .instrument(command_span(&context))
             .await?
+    }
+}
+
+impl Console {
+    /// Run another command in the same application and return its exit status.
+    ///
+    /// Pass the command name and each argument separately. The command shares this console's
+    /// input and output. Its `-q`, `-v`, and `-n` options apply only to that call.
+    ///
+    /// ```no_run
+    /// use laravel::console::{Console, command};
+    ///
+    /// #[command("package:install")]
+    /// async fn install(console: &mut Console) -> u8 {
+    ///     console.call(["migrate", "--force"]).await
+    /// }
+    /// # fn main() {}
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// Panics outside a running console command.
+    pub async fn call(&mut self, arguments: impl IntoIterator<Item = impl Into<OsString>>) -> u8 {
+        let invoke = Invoke::current();
+        let arguments = arguments.into_iter().map(Into::into).collect();
+        let caller = Caller {
+            verbosity: self.verbosity(),
+            no_interaction: self.no_interaction,
+            traps: std::mem::take(&mut self.traps),
+            console: self,
+        };
+
+        (invoke.0)(arguments, caller.console).await
+    }
+}
+
+// Restore the caller's settings even if it cancels the nested command...
+struct Caller<'a> {
+    console: &'a mut Console,
+    verbosity: Verbosity,
+    no_interaction: bool,
+    traps: signals::Callbacks,
+}
+
+impl Drop for Caller<'_> {
+    fn drop(&mut self) {
+        self.console.set_verbosity(self.verbosity);
+        self.console.no_interaction = self.no_interaction;
+        std::mem::swap(&mut self.console.traps, &mut self.traps);
     }
 }
 

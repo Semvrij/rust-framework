@@ -6,9 +6,9 @@ use std::sync::{Arc, Mutex};
 use futures_util::StreamExt;
 use laravel::ai::{
     self, Agent, AgentOptions, AnonymousAgent, Approval, Decisions, Event, FailedToolCall, Keep, Message, Middleware,
-    Modality, Model, Next, PendingStep, ProviderOptions, ProviderTarget, Prune, ReasoningEffort, Reply, Schema,
-    StepEvent, StepRequest, StepResponse, StepResult, StepStream, Stop, StoppedBy, TextProvider, Tool, ToolChoice,
-    ToolContext, ToolOutput, Tools, Usage,
+    Modality, Model, Next, PendingStep, ProviderOptions, ProviderTarget, Prune, ReasoningEffort, ReplayBlock, Reply,
+    Schema, StepEvent, StepRequest, StepResponse, StepResult, StepStream, Stop, StoppedBy, TextProvider, Tool,
+    ToolChoice, ToolContext, ToolOutput, Tools, Usage,
 };
 use laravel::broadcast::Channel;
 use laravel::config::ai::{Ai, Anthropic, Gemini, LaravelCloud, OpenAi, OpenAiCompatible, ProviderConfig};
@@ -27,10 +27,6 @@ fn test_app() -> Application {
         })
         .create()
 }
-
-// ---------------------------------------------------------------------------
-// 1. Prompts, agents, fakes, and structured output
-// ---------------------------------------------------------------------------
 
 #[derive(Default)]
 struct SupportAgent {
@@ -127,7 +123,6 @@ async fn fake_prevent_stray_prompts_rejects_unscripted_agents() {
 
 #[tokio::test]
 async fn structured_output_schema_validation_and_retry_once() {
-    // Verify generated JSON Schema shape first...
     let schema = TicketTriage::schema();
     assert_eq!(schema["type"], "object");
     assert_eq!(schema["additionalProperties"], false);
@@ -177,6 +172,113 @@ async fn structured_output_schema_validation_and_retry_once() {
     .await;
 }
 
+#[cfg(feature = "database-sqlite")]
+#[tokio::test]
+async fn a_repaired_answer_stores_one_message_with_usage_from_both_attempts() {
+    let app = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_env("DATABASE_URL", "sqlite::memory:")
+        .with_env("DB_MAX_CONNECTIONS", "1")
+        .create();
+
+    app.scope(async || {
+        mod ai_tables {
+            laravel::ai::tables!();
+        }
+        laravel::db::transaction(async |tx| ai_tables::migrate(tx).await)
+            .await
+            .unwrap();
+
+        let rejected = r#"{"priority":"urgent","confidence":250,"summary":"Outage"}"#;
+        let accepted = r#"{"priority":"urgent","confidence":95,"summary":"Database outage"}"#;
+        let _fake = ai::fake().script::<TriageAgent>([
+            Reply::text(rejected),
+            Reply::text(accepted).with_usage(Usage {
+                input_tokens: 30,
+                output_tokens: 5,
+                ..Usage::default()
+            }),
+        ]);
+
+        let response = TriageAgent
+            .for_user(("users", 1))
+            .prompt("Prod DB is down")
+            .prepare_step(move |step| async move {
+                if step.number == 1 {
+                    assert_eq!(step.messages[1].text(), rejected);
+                    assert_eq!(step.messages[2].role, ai::Role::User);
+                }
+                Ok(step)
+            })
+            .await
+            .unwrap();
+        assert_eq!(response.steps.len(), 2);
+        assert_eq!(response.steps[0].text, rejected);
+        assert_eq!(response.steps[1].text, accepted);
+        assert_eq!(response.usage, response.steps[0].usage.merge(&response.steps[1].usage));
+
+        #[derive(Debug, laravel::db::FromRow)]
+        struct Answer {
+            content: String,
+            usage: String,
+        }
+        let answers = laravel::db::table("agent_conversation_messages")
+            .filter(laravel::db::col("role").eq("assistant"))
+            .get::<Answer>()
+            .await
+            .unwrap();
+        assert_eq!(answers.len(), 1, "{answers:?}");
+        assert_eq!(answers[0].content, accepted);
+        assert_eq!(
+            serde_json::from_str::<Usage>(&answers[0].usage).unwrap(),
+            response.usage
+        );
+        assert_eq!(response.messages.len(), 2);
+        assert_eq!(response.messages[1].text(), accepted);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn openai_accepts_null_for_defaulted_fields_and_optional_enums() {
+    #[derive(Debug, Serialize, Deserialize, Schema)]
+    struct Ticket {
+        #[serde(default)]
+        tags: Vec<String>,
+        priority: Option<Priority>,
+    }
+
+    test_app()
+        .scope(async || {
+            let http = client::fake()
+                .with(
+                    "https://openai.test/v1/responses",
+                    client::response().json(json!({
+                        "output": [{"type": "message", "content": [{
+                            "type": "output_text", "text": r#"{"tags":null,"priority":null}"#
+                        }]}]
+                    })),
+                )
+                .prevent_stray_requests();
+
+            let response = ai::agent("Classify tickets.")
+                .output::<Ticket>()
+                .provider(OpenAi::with_api_key("key").base_url("https://openai.test/v1"))
+                .prompt("How do I update my card?")
+                .await
+                .unwrap();
+
+            assert!(response.output.tags.is_empty());
+            assert_eq!(response.output.priority, None);
+            let body: Value = serde_json::from_slice(http.recorded()[0].0.body()).unwrap();
+            assert_eq!(
+                body["text"]["format"]["schema"]["properties"]["priority"]["enum"],
+                json!(["low", "normal", "urgent", null])
+            );
+        })
+        .await;
+}
+
 #[tokio::test]
 async fn ad_hoc_agent_with_structured_output() {
     let app = test_app();
@@ -199,9 +301,52 @@ async fn ad_hoc_agent_with_structured_output() {
     .await;
 }
 
-// ---------------------------------------------------------------------------
-// 2. Tools: #[tool], agent binding, DI, concurrency, errors, repair, client tools
-// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn ad_hoc_agent_preserves_tools_across_output() {
+    let app = test_app();
+    app.scope(async || {
+        let fake = ai::fake().script::<AnonymousAgent<TicketTriage>>([
+            Reply::call("lookup_ticket", json!({ "id": 7 })),
+            Reply::output(TicketTriage {
+                priority: Priority::Urgent,
+                confidence: 95,
+                summary: "Ticket #7 escalated".into(),
+                assignee: None,
+            }),
+        ]);
+        let seen_tools = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_tools_hook = Arc::clone(&seen_tools);
+
+        let response = ai::agent("Classify tickets.")
+            .tools(ai::tools![ai::tools::web_search()])
+            .tool(Tool::dynamic(
+                "lookup_ticket",
+                "Look up a ticket by ID.",
+                json!({ "type": "object", "properties": { "id": { "type": "integer" } } }),
+                |_ctx, input| async move { Ok(ToolOutput::text(format!("ticket #{}", input["id"]))) },
+            ))
+            .output::<TicketTriage>()
+            .on_step_start(move |step| {
+                let seen = Arc::clone(&seen_tools_hook);
+                let names: Vec<String> = step.tools.iter().map(|t| t.name().to_owned()).collect();
+                async move {
+                    let mut guard = seen.lock().unwrap();
+                    if guard.is_empty() {
+                        *guard = names;
+                    }
+                }
+            })
+            .prompt("Check ticket #7")
+            .await
+            .unwrap();
+
+        fake.assert_tool_called::<AnonymousAgent<TicketTriage>>("lookup_ticket");
+        assert_eq!(*seen_tools.lock().unwrap(), vec!["web_search", "lookup_ticket"]);
+        assert_eq!(response.steps[0].tool_results[0].output, ToolOutput::text("ticket #7"));
+        assert_eq!(response.output.priority, Priority::Urgent);
+    })
+    .await;
+}
 
 #[derive(Clone)]
 struct BillingService {
@@ -282,7 +427,6 @@ async fn tool_binding_injection_safe_errors_and_direct_call() {
             counter: Arc::new(AtomicUsize::new(0)),
         };
 
-        // Direct unit-test invocation of a `#[tool]` function without touching any model!
         let direct = lookup_order(
             &agent,
             Inject::from(Arc::new(BillingService {
@@ -298,7 +442,6 @@ async fn tool_binding_injection_safe_errors_and_direct_call() {
         assert_eq!(direct["prefix"], "DIRECT");
         assert_eq!(direct["order_id"], 42);
 
-        // Full multi-step tool loop with parallel calls + safe error handling...
         let fake = ai::fake().script::<OpsAgent>([
             Reply::calls(vec![
                 ("lookup_order".into(), json!({ "order_id": 7 })),
@@ -437,9 +580,67 @@ async fn other_tasks_stay_out_of_a_waiting_agents_spans() {
         .await;
 }
 
-// ---------------------------------------------------------------------------
-// 3. Loop customization: prepare_step, StepMiddleware, Stop, prune_messages
-// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn streamed_agent_spans_inherit_parent_span() {
+    use tracing::Instrument as _;
+    use tracing_subscriber::layer::SubscriberExt as _;
+    use tracing_subscriber::registry::LookupSpan;
+
+    #[derive(Debug)]
+    struct RecordedSpan {
+        name: String,
+        parent: Option<String>,
+    }
+
+    #[derive(Clone, Default)]
+    struct RecordedSpans(Arc<std::sync::Mutex<Vec<RecordedSpan>>>);
+
+    impl<S> tracing_subscriber::Layer<S> for RecordedSpans
+    where
+        S: tracing::Subscriber + for<'a> LookupSpan<'a>,
+    {
+        fn on_new_span(
+            &self,
+            attrs: &tracing::span::Attributes<'_>,
+            _id: &tracing::span::Id,
+            ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let parent = attrs
+                .parent()
+                .and_then(|id| ctx.span(id))
+                .or_else(|| (!attrs.is_root()).then(|| ctx.lookup_current()).flatten())
+                .map(|span| span.name().to_owned());
+
+            self.0.lock().unwrap().push(RecordedSpan {
+                name: attrs.metadata().name().to_owned(),
+                parent,
+            });
+        }
+    }
+
+    let recorded = RecordedSpans::default();
+    let _subscriber = tracing::subscriber::set_default(tracing_subscriber::registry().with(recorded.clone()));
+
+    test_app()
+        .scope(async || {
+            let _fake = ai::fake().script::<AnonymousAgent>([Reply::text("Done.")]);
+
+            async {
+                ai::agent("Help.").prompt("Hi").stream().finish().await.unwrap();
+            }
+            .instrument(tracing::info_span!("parent_request"))
+            .await;
+        })
+        .await;
+
+    let spans = recorded.0.lock().unwrap();
+    assert!(
+        spans
+            .iter()
+            .any(|span| span.name == "ai.prompt" && span.parent.as_deref() == Some("parent_request")),
+        "expected ai.prompt to inherit parent_request span, saw: {spans:?}"
+    );
+}
 
 struct ShortCircuitCache {
     cached_reply: String,
@@ -572,10 +773,6 @@ async fn declarative_stop_conditions_set_stopped_by() {
     .await;
 }
 
-// ---------------------------------------------------------------------------
-// 4. Tool approvals: pause, approve, edit, reject, mismatch 409
-// ---------------------------------------------------------------------------
-
 #[derive(Default)]
 struct RefundAgent {
     threshold_cents: u64,
@@ -678,6 +875,55 @@ async fn tool_approvals_pause_edit_reject_and_mismatch() {
         );
     })
     .await;
+}
+
+#[cfg(feature = "database-sqlite")]
+#[tokio::test]
+async fn answering_a_tool_approval_completes_the_paused_assistant_message() -> Result<()> {
+    use laravel::db;
+
+    mod tables {
+        laravel::ai::tables!();
+    }
+
+    let app = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([("DATABASE_URL", "sqlite::memory:"), ("DB_MAX_CONNECTIONS", "1")])
+        .create();
+
+    app.scope(async || {
+        db::transaction(async |tx| tables::migrate(tx).await).await?;
+        let billing = || RefundAgent::default().for_user(("users", 1));
+
+        for decision in [
+            Decisions::approve_all(),
+            Decisions::reject_all("No."),
+            Decisions::reject_all(""),
+        ] {
+            let _fake = ai::fake()
+                .script::<RefundAgent>([Reply::call(
+                    "issue_refund",
+                    json!({ "order_id": 42, "amount_cents": 12_000 }),
+                )])
+                .reply::<RefundAgent>("Done.");
+            let paused = billing().prompt("Refund order #42").await?;
+            let conversation = paused.conversation_id.unwrap();
+            let assistant = db::table("agent_conversation_messages")
+                .filter(db::col("conversation_id").eq(conversation.as_str()))
+                .filter(db::col("role").eq("assistant"))
+                .order_by(db::col("id").asc());
+
+            assert_eq!(
+                assistant.value::<String>("status").await?.as_deref(),
+                Some("awaiting_approval")
+            );
+            billing().resume(&conversation).approvals(decision).await?;
+            assert_eq!(assistant.value::<String>("status").await?.as_deref(), Some("completed"));
+        }
+
+        Ok(())
+    })
+    .await
 }
 
 #[tokio::test]
@@ -956,10 +1202,6 @@ async fn unparsed_arguments_are_repaired_before_approval_when_no_parameter_is_re
     .await;
 }
 
-// ---------------------------------------------------------------------------
-// 5. Steering
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn live_steering_delivers_queued_followup_task() {
     let app = test_app();
@@ -977,10 +1219,6 @@ async fn live_steering_delivers_queued_followup_task() {
     })
     .await;
 }
-
-// ---------------------------------------------------------------------------
-// 6. Streaming: Event<T>, SSE, Vercel UI stream, AG-UI, and broadcast
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn streaming_events_sse_vercel_ag_ui_and_broadcast() {
@@ -1064,10 +1302,6 @@ async fn streaming_events_sse_vercel_ag_ui_and_broadcast() {
     .await;
 }
 
-// ---------------------------------------------------------------------------
-// 7. Wire-level provider adapters (Anthropic, OpenAI, OpenAI-compatible), failover & custom driver
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn anthropic_wire_adapter_sends_expected_request_and_parses_json_and_sse() {
     let app = Application::configure()
@@ -1142,6 +1376,297 @@ async fn anthropic_wire_adapter_sends_expected_request_and_parses_json_and_sse()
         assert_eq!(sent[0].header("anthropic-version"), Some("2023-06-01"));
     })
     .await;
+}
+
+fn anthropic_reply(stop_reason: &str, content: &Value) -> client::FakeResponse {
+    client::response().json(json!({ "id": "msg_1", "model": "m", "stop_reason": stop_reason, "content": content }))
+}
+
+fn anthropic_streamed_reply(stop_reason: &str, content: &Value) -> client::FakeResponse {
+    let mut events = Vec::new();
+    for (index, block) in content.as_array().unwrap().iter().enumerate() {
+        let mut start = block.clone();
+        let mut deltas = Vec::new();
+        match block["type"].as_str().unwrap() {
+            "text" => {
+                start = json!({ "type": "text", "text": "" });
+                deltas.push(json!({ "type": "text_delta", "text": block["text"] }));
+                for citation in block["citations"].as_array().into_iter().flatten() {
+                    deltas.push(json!({ "type": "citations_delta", "citation": citation }));
+                }
+            }
+            "tool_use" | "server_tool_use" => {
+                start["input"] = json!({});
+                deltas.push(json!({ "type": "input_json_delta", "partial_json": block["input"].to_string() }));
+            }
+            _ => {}
+        }
+        events.push(json!({ "type": "content_block_start", "index": index, "content_block": start }));
+        for delta in deltas {
+            events.push(json!({ "type": "content_block_delta", "index": index, "delta": delta }));
+        }
+        events.push(json!({ "type": "content_block_stop", "index": index }));
+    }
+    events.push(json!({ "type": "message_delta", "delta": { "stop_reason": stop_reason } }));
+    events.push(json!({ "type": "message_stop" }));
+    let frames: Vec<String> = events.iter().map(|event| format!("data: {event}\n\n")).collect();
+    client::response().body(frames.concat())
+}
+
+#[ai::tool]
+async fn save_note(text: String) -> Result<String> {
+    Ok(format!("Saved: {text}"))
+}
+
+#[tokio::test]
+async fn anthropic_turns_with_web_searches_go_back_unchanged() {
+    let search = |id: &str| json!({ "type": "server_tool_use", "id": id, "name": "web_search", "input": { "query": "Tulsa tax rate" } });
+    let results = |id: &str| {
+        json!({
+            "type": "web_search_tool_result", "tool_use_id": id,
+            "content": [{ "type": "web_search_result", "url": "https://example.com/tulsa", "title": "Tulsa", "encrypted_content": "EqgfCioIARgB", "page_age": null }]
+        })
+    };
+    let paused = json!([search("srvtoolu_1"), results("srvtoolu_1")]);
+    let calls_tool = json!([
+        { "type": "text", "text": "The rate is " },
+        { "type": "text", "text": "8.5%.", "citations": [{ "type": "web_search_result_location", "url": "https://example.com/tulsa", "title": "Tulsa", "encrypted_index": "Eo8B", "cited_text": "8.5%" }] },
+        search("srvtoolu_2"),
+        { "type": "tool_use", "id": "toolu_1", "name": "save_note", "input": { "text": "8.5%" } }
+    ]);
+    let done = json!([results("srvtoolu_2"), { "type": "text", "text": "Done." }]);
+
+    test_app()
+        .scope(async || {
+            for streaming in [false, true] {
+                let reply = if streaming {
+                    anthropic_streamed_reply
+                } else {
+                    anthropic_reply
+                };
+                let replies = client::sequence()
+                    .push(reply("pause_turn", &paused))
+                    .push(reply("tool_use", &calls_tool))
+                    .push(reply("end_turn", &done));
+                let http = client::fake().with("*", replies).prevent_stray_requests();
+
+                let pending = ai::prompt("Find the tax rate in Tulsa.")
+                    .provider(Anthropic::with_api_key("key").default_model("m"))
+                    .tool(ai::tools::web_search())
+                    .tool(save_note::tool())
+                    .prepare_step(|step| async move {
+                        let pruned =
+                            ai::prune_messages(&step.messages, &Prune::new().tool_calls(Keep::LastMessages(4)));
+                        Ok(step.replace_history(pruned))
+                    });
+                let response: ai::Response = if streaming {
+                    pending.stream().finish().await
+                } else {
+                    pending.await
+                }
+                .unwrap();
+
+                assert_eq!(response.output, "Done.");
+                let last: Value = serde_json::from_slice(http.sent()[2].body()).unwrap();
+                assert_eq!(last["messages"][1], json!({ "role": "assistant", "content": paused }));
+                assert_eq!(
+                    last["messages"][2],
+                    json!({ "role": "assistant", "content": calls_tool })
+                );
+                assert_eq!(last["messages"][3]["content"][0]["tool_use_id"], "toolu_1");
+            }
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn anthropic_leaves_out_searches_that_can_no_longer_be_answered() {
+    let search =
+        json!({ "type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": { "query": "Tulsa" } });
+    let results = json!({ "type": "web_search_tool_result", "tool_use_id": "srvtoolu_1", "content": [] });
+    let looking = json!({ "type": "text", "text": "I'll look." });
+    let done = json!({ "type": "text", "text": "Done." });
+
+    test_app()
+        .scope(async || {
+            let replies = client::sequence()
+                .push(anthropic_reply("pause_turn", &json!([looking, search])))
+                .push(anthropic_reply("end_turn", &json!([done])))
+                .push(anthropic_reply("end_turn", &json!([done])));
+            let http = client::fake().with("*", replies).prevent_stray_requests();
+            let prompt = |text: &str| {
+                ai::prompt(text)
+                    .provider(Anthropic::with_api_key("key").default_model("m"))
+                    .tool(ai::tools::web_search())
+            };
+
+            // The step limit ends the turn before the search runs...
+            let paused: ai::Response = prompt("Find the tax rate.").max_steps(1).await.unwrap();
+            let _: ai::Response = prompt("Never mind.").messages(paused.messages).await.unwrap();
+
+            // The search was trimmed from the history, but its results weren't...
+            let mut trimmed = Message::assistant("Done.");
+            trimmed.replay_blocks = vec![ReplayBlock::new(results), ReplayBlock::new(done.clone())];
+            let _: ai::Response = prompt("Thanks.").messages(vec![trimmed]).await.unwrap();
+
+            let sent = |index: usize| serde_json::from_slice::<Value>(http.sent()[index].body()).unwrap();
+            assert_eq!(sent(1)["messages"][1]["content"], json!([looking]));
+            assert_eq!(sent(2)["messages"][0]["content"], json!([done]));
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn anthropic_sends_configured_headers_and_replays_fallback_blocks() {
+    let app = test_app();
+
+    app.scope(async || {
+        let fallback = json!({
+            "type": "fallback",
+            "from": { "model": "claude-fable-5" },
+            "to": { "model": "claude-opus-4-8" },
+            "trigger": { "type": "refusal", "category": "cyber" }
+        });
+        let http_fake = client::fake()
+            .with(
+                "https://fallback.anthropic.test/v1/messages",
+                client::sequence()
+                    .push(client::response().json(json!({
+                        "model": "claude-opus-4-8",
+                        "content": [
+                            fallback,
+                            { "type": "thinking", "thinking": "Check it.", "signature": "sig" },
+                            { "type": "text", "text": "Checking." },
+                            { "type": "tool_use", "id": "toolu_1", "name": "ping", "input": {} }
+                        ],
+                        "stop_reason": "tool_use"
+                    })))
+                    .push(client::response().json(json!({
+                        "model": "claude-opus-4-8",
+                        "content": [{ "type": "text", "text": "Done." }],
+                        "stop_reason": "end_turn"
+                    }))),
+            )
+            .prevent_stray_requests();
+
+        let response = ai::prompt("Is it up?")
+            .provider(
+                Anthropic::with_api_key("sk-ant-test")
+                    .base_url("https://fallback.anthropic.test/v1")
+                    .header("anthropic-beta", "server-side-fallback-2026-07-01"),
+            )
+            .provider_options(ProviderOptions::new().set("anthropic", "fallbacks", json!("default")))
+            .tool(ping_tool())
+            .await
+            .unwrap();
+        assert_eq!(response.output, "Done.");
+
+        let sent = http_fake.sent();
+        assert_eq!(sent.len(), 2);
+        for request in &sent {
+            assert_eq!(
+                request.header("anthropic-beta"),
+                Some("server-side-fallback-2026-07-01")
+            );
+        }
+        let body: Value = serde_json::from_slice(sent[1].body()).unwrap();
+        assert_eq!(
+            body["messages"][1]["content"],
+            json!([
+                fallback,
+                { "type": "thinking", "thinking": "Check it.", "signature": "sig" },
+                { "type": "text", "text": "Checking." },
+                { "type": "tool_use", "id": "toolu_1", "name": "ping", "input": {} }
+            ])
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn anthropic_streams_that_fall_back_partway_drop_the_declined_thinking_and_tool_calls() {
+    let app = test_app();
+
+    app.scope(async || {
+        let fallback = json!({
+            "type": "fallback",
+            "from": { "model": "claude-fable-5" },
+            "to": { "model": "claude-opus-4-8" },
+            "trigger": { "type": "refusal", "category": null }
+        });
+        let events = [
+            json!({ "type": "message_start", "message": { "model": "claude-fable-5" } }),
+            json!({ "type": "content_block_start", "index": 0, "content_block": { "type": "thinking" } }),
+            json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "thinking_delta", "thinking": "Old." } }),
+            json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "signature_delta", "signature": "old" } }),
+            json!({ "type": "content_block_stop", "index": 0 }),
+            json!({ "type": "content_block_start", "index": 1, "content_block": { "type": "text" } }),
+            json!({ "type": "content_block_delta", "index": 1, "delta": { "type": "text_delta", "text": "Let me " } }),
+            json!({ "type": "content_block_stop", "index": 1 }),
+            json!({ "type": "content_block_start", "index": 2, "content_block": { "type": "tool_use", "id": "toolu_old", "name": "ping" } }),
+            json!({ "type": "content_block_stop", "index": 2 }),
+            json!({ "type": "content_block_start", "index": 3, "content_block": fallback }),
+            json!({ "type": "content_block_stop", "index": 3 }),
+            json!({ "type": "content_block_start", "index": 4, "content_block": { "type": "thinking" } }),
+            json!({ "type": "content_block_delta", "index": 4, "delta": { "type": "thinking_delta", "thinking": "New." } }),
+            json!({ "type": "content_block_delta", "index": 4, "delta": { "type": "signature_delta", "signature": "new" } }),
+            json!({ "type": "content_block_stop", "index": 4 }),
+            json!({ "type": "content_block_start", "index": 5, "content_block": { "type": "text" } }),
+            json!({ "type": "content_block_delta", "index": 5, "delta": { "type": "text_delta", "text": "check." } }),
+            json!({ "type": "content_block_stop", "index": 5 }),
+            json!({ "type": "content_block_start", "index": 6, "content_block": { "type": "tool_use", "id": "toolu_new", "name": "ping" } }),
+            json!({ "type": "content_block_stop", "index": 6 }),
+            json!({ "type": "message_delta", "delta": { "stop_reason": "tool_use" } }),
+            json!({ "type": "message_stop" }),
+        ];
+        let sse = events.map(|event| format!("data: {event}\n\n")).concat();
+        let done = concat!(
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        let http_fake = client::fake()
+            .with(
+                "https://fallback-stream.anthropic.test/v1/messages",
+                client::sequence()
+                    .push(client::response().body(sse))
+                    .push(client::response().body(done)),
+            )
+            .prevent_stray_requests();
+
+        let response = ai::prompt("Is it up?")
+            .provider(Anthropic::with_api_key("sk-ant-test").base_url("https://fallback-stream.anthropic.test/v1"))
+            .tool(ping_tool())
+            .stream()
+            .finish()
+            .await
+            .unwrap();
+        assert_eq!(response.steps[0].text, "Let me check.");
+        assert_eq!(response.steps[0].model, "claude-opus-4-8");
+
+        let body: Value = serde_json::from_slice(http_fake.sent()[1].body()).unwrap();
+        assert_eq!(
+            body["messages"].as_array().unwrap()[1..],
+            [
+                json!({ "role": "assistant", "content": [
+                    { "type": "text", "text": "Let me " },
+                    fallback,
+                    { "type": "thinking", "thinking": "New.", "signature": "new" },
+                    { "type": "text", "text": "check." },
+                    { "type": "tool_use", "id": "toolu_new", "name": "ping", "input": {} }
+                ] }),
+                json!({ "role": "user", "content": [
+                    { "type": "tool_result", "tool_use_id": "toolu_new", "content": "pong" }
+                ] }),
+            ]
+        );
+    })
+    .await;
+}
+
+fn ping_tool() -> Tool<ai::AnonymousAgent> {
+    Tool::dynamic("ping", "Ping.", json!({ "type": "object" }), |_ctx, _args| async move {
+        Ok(ToolOutput::Text("pong".into()))
+    })
 }
 
 #[tokio::test]
@@ -1296,6 +1821,45 @@ async fn typesafe_errors_expose_the_detail_message_and_error_type() {
                 assert_eq!(error.code.as_deref(), code);
                 assert_eq!(error.status, Some(status));
             }
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn openai_compatible_classifies_errors_in_successful_responses() {
+    test_app()
+        .scope(async || {
+            let invalid = json!({"error": {"code": 400, "message": "Invalid key: sk-test"}});
+            let rate_limit = json!({"error": {"code": 429, "message": "Slow down"}});
+            let choice = json!({"choices": [{
+                "delta": {"content": "Partial"},
+                "error": {"code": 502, "message": "Upstream failed"}
+            }]});
+            let _http = client::fake()
+                .with(
+                    "https://compatible.test/*",
+                    client::sequence()
+                        .push(client::response().json(invalid))
+                        .push(client::response().body(format!("data: {rate_limit}\n\ndata: [DONE]\n\n")))
+                        .push(client::response().body(format!("data: {choice}\n\ndata: [DONE]\n\n"))),
+                )
+                .prevent_stray_requests();
+            let prompt =
+                || ai::prompt("Hi").provider(OpenAiCompatible::new("https://compatible.test/v1").api_key("sk-test"));
+
+            let error = prompt().await.unwrap_err();
+            let error = error.downcast_ref::<ai::ProviderError>().unwrap();
+            assert_eq!(error.status, Some(400));
+            assert!(!error.failoverable);
+            assert_eq!(error.message, "Invalid key: [redacted]");
+
+            let error = prompt().stream().finish().await.unwrap_err();
+            assert!(error.is::<ai::RateLimited>());
+
+            let error = prompt().stream().finish().await.unwrap_err();
+            let error = error.downcast_ref::<ai::ProviderError>().unwrap();
+            assert_eq!(error.status, Some(502));
+            assert_eq!(error.message, "Upstream failed");
         })
         .await;
 }
@@ -1597,6 +2161,71 @@ async fn token_usage_reporting_matches_provider_and_protocol_contracts() {
 }
 
 #[tokio::test]
+async fn openai_chooses_strict_mode_per_schema() {
+    #[derive(Debug, Serialize, Deserialize, Schema)]
+    struct Product {
+        options: Option<std::collections::HashMap<String, String>>,
+    }
+
+    test_app()
+        .scope(async || {
+            let url = "https://schema.test/v1";
+            let text = r#"{"options":{"size":"M"}}"#;
+            let http = client::fake()
+                .with(
+                    "https://schema.test/v1/responses",
+                    client::response().json(json!({
+                        "status": "completed",
+                        "output": [{ "type": "message", "content": [{ "type": "output_text", "text": text }] }],
+                    })),
+                )
+                .with(
+                    "https://schema.test/v1/chat/completions",
+                    client::response().json(json!({
+                        "choices": [{ "message": { "content": text }, "finish_reason": "stop" }],
+                    })),
+                )
+                .prevent_stray_requests();
+
+            let providers: [ProviderTarget; 2] = [
+                OpenAi::with_api_key("key").base_url(url).into(),
+                OpenAiCompatible::new(url).default_model("llama-3.3").into(),
+            ];
+            for provider in providers {
+                let filter = json!({ "type": "object", "properties": { "value": {} } });
+                let checkout = json!({ "type": "object", "properties": {} });
+                ai::prompt("Find a shirt in size M.")
+                    .provider(provider)
+                    .output::<Product>()
+                    .tool(Tool::client("filter", "Filter products.", filter).strict(true))
+                    .tool(Tool::client("checkout", "Check out.", checkout).strict(true))
+                    .await
+                    .unwrap();
+            }
+
+            http.assert_sent_count(2);
+            for (request, _) in http.recorded() {
+                let body: Value = serde_json::from_slice(request.body()).unwrap();
+                let (format, filter, checkout) = if let Some(text) = body.get("text") {
+                    (&text["format"], &body["tools"][0], &body["tools"][1])
+                } else {
+                    (
+                        &body["response_format"]["json_schema"],
+                        &body["tools"][0]["function"],
+                        &body["tools"][1]["function"],
+                    )
+                };
+                assert_eq!(format["strict"], false);
+                assert_eq!(format["schema"], Product::schema());
+                assert_eq!(filter["strict"], false);
+                assert_eq!(checkout["strict"], true);
+                assert_eq!(checkout["parameters"]["additionalProperties"], false);
+            }
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn openai_responses_wire_adapter_and_provider_failover() {
     let app = Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
@@ -1669,6 +2298,98 @@ async fn openai_responses_wire_adapter_and_provider_failover() {
         assert_eq!(streamed.provider, "local");
         assert_eq!(streamed.usage.input_tokens, 6);
         assert_eq!(streamed.usage.output_tokens, 4);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn openai_refusals_keep_their_text_and_skip_structured_output_repair() {
+    let reply = json!({
+        "status": "completed",
+        "output": [{"type": "message", "content": [{"type": "refusal", "refusal": "I can't help."}]}],
+    });
+    let events = [
+        json!({"type": "response.refusal.delta", "delta": "I can't"}),
+        json!({"type": "response.refusal.delta", "delta": " help."}),
+        json!({"type": "response.refusal.done", "refusal": "I can't help."}),
+        json!({"type": "response.completed", "response": reply}),
+    ];
+
+    test_app()
+        .scope(async || {
+            let http = client::fake()
+                .with(
+                    "https://api.openai.test/v1/responses",
+                    client::sequence()
+                        .push(reply.clone())
+                        .push(events.map(|event| format!("data: {event}\n\n")).concat())
+                        .when_empty(reply),
+                )
+                .prevent_stray_requests();
+            let provider = OpenAi::with_api_key("key").base_url("https://api.openai.test/v1");
+            let prompt = || ai::prompt("Classify this ticket").provider(provider.clone());
+
+            for response in [prompt().await.unwrap(), prompt().stream().finish().await.unwrap()] {
+                assert_eq!(response.text, "I can't help.");
+                assert_eq!(response.finish_reason, ai::FinishReason::ContentFilter);
+            }
+
+            let error = prompt().output::<TicketTriage>().await.unwrap_err();
+            let invalid = error.downcast_ref::<ai::InvalidOutput>().unwrap();
+            assert!(invalid.reason.contains("refused"));
+            assert!(invalid.reason.contains("I can't help."));
+            http.assert_sent_count(3);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn failover_triggers_on_http_client_connection_errors() {
+    let app = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_config(|config, _| {
+            let mut ai_cfg = Ai {
+                default: "resilient".into(),
+                ..Default::default()
+            };
+            let openai = OpenAi {
+                api_key: Some("sk-openai-test".into()),
+                base_url: "https://api.openai.test/v1".into(),
+                ..Default::default()
+            };
+            ai_cfg.add_provider("openai", openai);
+            ai_cfg.add_provider(
+                "local",
+                OpenAiCompatible::new("https://local.llm.test/v1").default_model("llama-3.3"),
+            );
+            ai_cfg.add_provider("resilient", ProviderConfig::failover(["openai", "local"]));
+            config.set(ai_cfg);
+        })
+        .create();
+
+    app.scope(async || {
+        let local_json = json!({
+            "id": "chatcmpl-1",
+            "model": "llama-3.3",
+            "choices": [{
+                "index": 0,
+                "message": { "role": "assistant", "content": "Recovered from connection error!" },
+                "finish_reason": "stop"
+            }],
+            "usage": { "prompt_tokens": 5, "completion_tokens": 4 }
+        });
+
+        let _http_fake = client::fake()
+            .with("https://api.openai.test/v1/responses", client::failed_connection())
+            .with(
+                "https://local.llm.test/v1/chat/completions",
+                client::response().json(&local_json),
+            )
+            .prevent_stray_requests();
+
+        let response = ai::prompt("Test connection failover").await.unwrap();
+        assert_eq!(response.output, "Recovered from connection error!");
+        assert_eq!(response.provider, "local");
     })
     .await;
 }
@@ -1818,8 +2539,56 @@ async fn failover_after_a_tool_step_continues_the_run_on_the_next_provider() {
 }
 
 #[tokio::test]
+async fn steps_keep_the_usage_object_their_provider_reported() {
+    let app = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_config(|config, _| {
+            config.set(Ai::default());
+        })
+        .create();
+
+    app.scope(async || {
+        let usage = json!({
+            "input_tokens": 10,
+            "output_tokens": 5,
+            "speed": "fast",
+            "server_tool_use": { "web_search_requests": 3 }
+        });
+        let message = json!({
+            "id": "msg_1",
+            "model": "claude-opus-5-5",
+            "content": [{ "type": "text", "text": "Hello" }],
+            "stop_reason": "end_turn",
+            "usage": usage
+        });
+        // The stream reports the speed when the message starts and counts the searches when it ends...
+        let stream = concat!(
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_2\",\"model\":\"claude-opus-5-5\",\"usage\":{\"input_tokens\":10,\"output_tokens\":1,\"speed\":\"fast\",\"server_tool_use\":{\"web_search_requests\":0}}}}\n\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5,\"server_tool_use\":{\"web_search_requests\":3}}}\n\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        let _http = client::fake()
+            .with(
+                "https://api.anthropic.com/v1/messages",
+                client::sequence()
+                    .push(client::response().json(&message))
+                    .push(client::response().body(stream)),
+            )
+            .prevent_stray_requests();
+
+        let anthropic = || Anthropic::with_api_key("sk-ant-test");
+        let prompted = ai::prompt("Hi").provider(anthropic()).await.unwrap();
+        let streamed = ai::prompt("Hi").provider(anthropic()).stream().finish().await.unwrap();
+
+        assert_eq!(prompted.steps[0].raw_usage, usage);
+        assert_eq!(streamed.steps[0].raw_usage, usage);
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn laravel_cloud_gateway_routes_anthropic_and_open_responses_and_enforces_rules() {
-    use laravel::ai::{Attachment, ProviderOptions, ReplayBlock};
+    use laravel::ai::{Attachment, ProviderOptions};
 
     let app = Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
@@ -2036,6 +2805,77 @@ async fn laravel_cloud_gateway_routes_anthropic_and_open_responses_and_enforces_
         assert_eq!(failover_ok.output, "Backup answered!");
     })
     .await;
+}
+
+#[tokio::test]
+async fn xai_text_options_override_openai_defaults() {
+    test_app()
+        .scope(async || {
+            let http = client::fake().with("*", json!({ "status": "completed", "output": [] }));
+            let options = ProviderOptions::new()
+                .set("openai", "user", json!("user-42"))
+                .set("openai", "store", json!(true))
+                .set("xai", "store", json!(false));
+
+            ai::prompt("Hi")
+                .provider(laravel::config::ai::Xai::with_api_key("key"))
+                .provider_options(options)
+                .await
+                .unwrap();
+
+            let body = http.sent()[0].data();
+            assert_eq!(body["user"], "user-42");
+            assert_eq!(body["store"], false);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn web_search_domain_filters() {
+    test_app()
+        .scope(async || {
+            let allowed = ai::tools::web_search().allow_domains(["rust-lang.org", "docs.rs"]);
+            let blocked = ai::ProviderTool::WebSearch {
+                max_uses: None,
+                allowed_domains: vec![],
+                blocked_domains: vec!["example.com".into()],
+            };
+            let openai = ProviderTarget::from(OpenAi::with_api_key("key"));
+            let xai = ProviderTarget::from(laravel::config::ai::Xai::with_api_key("key"));
+
+            for (provider, blocked_key) in [(openai, "blocked_domains"), (xai, "excluded_domains")] {
+                for (search, filters) in [
+                    (
+                        allowed.clone(),
+                        json!({ "allowed_domains": ["rust-lang.org", "docs.rs"] }),
+                    ),
+                    (blocked.clone(), json!({ (blocked_key): ["example.com"] })),
+                ] {
+                    let http = client::fake().with("*", json!({ "status": "completed", "output": [] }));
+                    ai::prompt("What changed in Rust?")
+                        .provider(provider.clone())
+                        .tool(search)
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        http.sent()[0].data()["tools"],
+                        json!([{ "type": "web_search", "filters": filters }])
+                    );
+                }
+            }
+
+            let http = client::fake();
+            for search in [allowed, blocked] {
+                let error = ai::prompt("What changed in Rust?")
+                    .provider(Gemini::with_api_key("key"))
+                    .tool(search)
+                    .await
+                    .unwrap_err();
+                assert!(error.to_string().contains("domain"), "{error}");
+            }
+            http.assert_nothing_sent();
+        })
+        .await;
 }
 
 #[tokio::test]
@@ -2357,17 +3197,36 @@ async fn streams_cut_off_before_the_provider_finishes_fail_the_step() {
         "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6.2-sol\"}}\n\n",
         "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"delta\":\"The capital of\"}\n\n",
     );
+    let anthropic_call = concat!(
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"call_1\",\"name\":\"refund_order\"}}\n\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}\n\n",
+    );
+    let compatible_text =
+        "data: {\"choices\":[{\"delta\":{\"content\":\"The capital of\"},\"finish_reason\":null}]}\n\n";
 
     test_app()
         .scope(async || {
             let _http = client::fake()
                 .with("https://gemini.cut.test/*", client::response().body(gemini_call))
                 .with("https://openai.cut.test/*", client::response().body(openai_text))
+                .with("https://anthropic.cut.test/*", client::response().body(anthropic_call))
+                .with(
+                    "https://compatible.cut.test/*",
+                    client::response().body(compatible_text),
+                )
                 .prevent_stray_requests();
             let gemini = Gemini::with_api_key("key").base_url("https://gemini.cut.test/v1beta");
             let openai = OpenAi::with_api_key("key").base_url("https://openai.cut.test/v1");
+            let anthropic = Anthropic::with_api_key("key").base_url("https://anthropic.cut.test/v1");
+            let compatible = OpenAiCompatible::new("https://compatible.cut.test/v1").default_model("llama-3.3");
 
-            for provider in [ProviderTarget::from(gemini), ProviderTarget::from(openai)] {
+            for provider in [
+                ProviderTarget::from(gemini),
+                openai.into(),
+                anthropic.into(),
+                compatible.into(),
+            ] {
                 let mut stream = ai::prompt("Hi").tool(refund_order::tool()).provider(provider).stream();
                 let mut error = None;
                 while let Some(event) = stream.next().await {
@@ -2382,6 +3241,108 @@ async fn streams_cut_off_before_the_provider_finishes_fail_the_step() {
                 let error = error.expect("the stream should end with an error");
                 assert!(error.is::<ai::ProviderError>(), "unexpected error: {error:?}");
             }
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn ai_requests_may_outlast_the_http_clients_timeout() {
+    use std::time::Duration;
+
+    use laravel::time::ToSpan;
+
+    let slow = Duration::from_millis(400);
+    let router = axum::Router::new()
+        .route(
+            "/responses",
+            axum::routing::post(async move |body: String| {
+                if body.contains("\"stream\":true") {
+                    let event = json!({
+                        "type": "response.completed",
+                        "response": { "id": "resp_1", "status": "completed", "output": [] }
+                    });
+                    let events = futures_util::stream::once(async move {
+                        tokio::time::sleep(slow).await;
+                        Ok::<_, std::convert::Infallible>(format!("data: {event}\n\n"))
+                    });
+                    return axum::body::Body::from_stream(events);
+                }
+                tokio::time::sleep(slow).await;
+                let output = json!([{ "type": "message", "content": [{ "type": "output_text", "text": "Done." }] }]);
+                json!({ "id": "resp_1", "status": "completed", "output": output })
+                    .to_string()
+                    .into()
+            }),
+        )
+        .route(
+            "/images/generations",
+            axum::routing::post(async move || {
+                tokio::time::sleep(slow).await;
+                json!({ "data": [{ "b64_json": "aW1hZ2U=" }] }).to_string()
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_config(|config, _| {
+            config.set(Ai::default());
+        })
+        .with_services(|app| {
+            app.instance(client::Client::new().timeout(100.milliseconds()));
+        })
+        .create()
+        .scope(async || {
+            let openai = || OpenAi::with_api_key("key").base_url(&url);
+            let prompt = || ai::prompt("Hi").provider(openai()).timeout(2.minutes());
+
+            assert_eq!(prompt().await.unwrap().output, "Done.");
+            prompt().stream().finish().await.unwrap();
+            ai::image("A donut").provider(openai()).await.unwrap();
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn gemini_replays_the_repaired_tool_call_with_its_result_id() {
+    test_app()
+        .scope(async || {
+            let http = client::fake()
+                .with(
+                    "https://gemini.repair.test/*",
+                    client::sequence()
+                        .push(client::response().json(json!({
+                            "status": "requires_action",
+                            "steps": [{ "type": "function_call", "name": "refund", "arguments": { "order": 42 }, "signature": "sig" }]
+                        })))
+                        .push(client::response().json(json!({
+                            "status": "completed",
+                            "steps": [{ "type": "model_output", "content": [{ "type": "text", "text": "Refunded." }] }]
+                        }))),
+                )
+                .prevent_stray_requests();
+
+            ai::prompt("Refund order 42")
+                .tool(refund_order::tool())
+                .provider(Gemini::with_api_key("key").base_url("https://gemini.repair.test/v1beta"))
+                .repair_tool_call(|failed| async move {
+                    let mut call = failed.tool_call;
+                    call.name = "refund_order".into();
+                    call.arguments = json!({ "order_id": 42 });
+                    Ok(Some(call))
+                })
+                .await
+                .unwrap();
+
+            let request: Value = serde_json::from_slice(http.recorded()[1].0.body()).unwrap();
+            let result = &request["input"][2];
+            assert!(result["call_id"].as_str().is_some_and(|id| !id.is_empty()));
+            assert_eq!(request["input"][1], json!({
+                "type": "function_call", "id": result["call_id"], "name": "refund_order",
+                "arguments": { "order_id": 42 }, "signature": "sig"
+            }));
         })
         .await;
 }
@@ -2425,6 +3386,137 @@ async fn gemini_tool_calls_with_unparsable_arguments_do_not_run() {
             let replayed: Value = serde_json::from_slice(http.recorded()[1].0.body()).unwrap();
             assert_eq!(replayed["input"][1]["type"], "function_call");
             assert_eq!(replayed["input"][1]["arguments"], json!({}));
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn tool_calls_cut_off_by_the_token_limit_do_not_run() {
+    #[derive(Debug, Serialize, Deserialize, Schema)]
+    struct Refund {
+        summary: String,
+    }
+
+    // Each reply reaches the token limit before the call's arguments are written...
+    let anthropic_call = json!({ "type": "tool_use", "id": "call_1", "name": "refund_order", "input": {} });
+    let anthropic = |stop_reason: &str| {
+        (
+            json!({ "id": "msg_1", "stop_reason": stop_reason, "content": [anthropic_call] }),
+            vec![
+                json!({ "type": "content_block_start", "index": 0, "content_block": anthropic_call }),
+                json!({ "type": "content_block_stop", "index": 0 }),
+                json!({ "type": "message_delta", "delta": { "stop_reason": stop_reason } }),
+                json!({ "type": "message_stop" }),
+            ],
+        )
+    };
+    let openai_call =
+        json!({ "type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "refund_order", "arguments": "" });
+    let openai_reply = json!({
+        "id": "resp_1", "status": "incomplete", "incomplete_details": { "reason": "max_output_tokens" },
+        "output": [openai_call],
+    });
+    let openai_events = vec![
+        json!({ "type": "response.output_item.added", "item": openai_call }),
+        json!({ "type": "response.output_item.done", "item": openai_call }),
+        json!({ "type": "response.incomplete", "response": openai_reply }),
+    ];
+    let chat_calls = json!([{ "index": 0, "id": "call_1", "function": { "name": "refund_order", "arguments": "" } }]);
+    let chat =
+        |message: &str| json!({ "choices": [{ message: { "tool_calls": chat_calls }, "finish_reason": "length" }] });
+    let gemini_call = json!({ "type": "function_call", "id": "call_1", "name": "refund_order", "arguments": {} });
+    let gemini_events = vec![
+        json!({ "event_type": "step.start", "index": 0, "step": gemini_call }),
+        json!({ "event_type": "interaction.completed", "interaction": { "id": "int_1", "status": "incomplete" } }),
+    ];
+
+    let url = "https://cut-off.test/v1";
+    let anthropic_provider = || ProviderTarget::from(Anthropic::with_api_key("key").base_url(url));
+    let cases = [
+        ("anthropic", anthropic_provider(), anthropic("max_tokens")),
+        (
+            "anthropic context window",
+            anthropic_provider(),
+            anthropic("model_context_window_exceeded"),
+        ),
+        (
+            "openai",
+            OpenAi::with_api_key("key").base_url(url).into(),
+            (openai_reply, openai_events),
+        ),
+        (
+            "openai compatible",
+            OpenAiCompatible::new(url).default_model("llama-3.3").into(),
+            (chat("message"), vec![chat("delta")]),
+        ),
+        (
+            "gemini",
+            Gemini::with_api_key("key").base_url(url).into(),
+            (
+                json!({ "id": "int_1", "status": "incomplete", "steps": [gemini_call] }),
+                gemini_events,
+            ),
+        ),
+    ];
+
+    test_app()
+        .scope(async || {
+            for (case, provider, (reply, events)) in cases {
+                let sse: Vec<String> = events.iter().map(|event| format!("data: {event}\n\n")).collect();
+                let http = client::fake()
+                    .with(
+                        "https://cut-off.test/*",
+                        client::sequence()
+                            .push(client::response().json(&reply))
+                            .push(client::response().status(500))
+                            .push(client::response().body(sse.concat()))
+                            .push(client::response().status(500)),
+                    )
+                    .prevent_stray_requests();
+                let steps = Arc::new(Mutex::new(Vec::new()));
+                let prompt = || {
+                    let steps = Arc::clone(&steps);
+                    ai::prompt("Refund order 4")
+                        .output::<Refund>()
+                        .tool(refund_order::tool())
+                        .provider(provider.clone())
+                        .on_step_finish(move |step| {
+                            steps.lock().unwrap().push(step.clone());
+                            std::future::ready(())
+                        })
+                };
+
+                // The empty reply isn't a `Refund`, so the agent asks again, which fails here...
+                assert!(prompt().await.is_err(), "{case}");
+                let mut stream = prompt().stream();
+                let mut errors = Vec::new();
+                while let Some(event) = stream.next().await {
+                    match event {
+                        Ok(Event::ToolCall(call)) => panic!("{case}: the cut-off call was requested: {call:?}"),
+                        Ok(Event::ToolInputError { id, .. }) => errors.push(id),
+                        _ => {}
+                    }
+                }
+                assert_eq!(errors, ["call_1"], "{case}");
+
+                let steps = steps.lock().unwrap();
+                assert_eq!(steps.len(), 2, "{case}");
+                for step in steps.iter() {
+                    assert_eq!(step.finish_reason, ai::FinishReason::Length, "{case}");
+                    assert!(
+                        step.tool_calls.is_empty() && step.tool_results.is_empty(),
+                        "{case}: {step:?}"
+                    );
+                }
+
+                for (request, _) in [&http.recorded()[1], &http.recorded()[3]] {
+                    let body: Value = serde_json::from_slice(request.body()).unwrap();
+                    assert!(body.get("previous_response_id").is_none(), "{case}: {body}");
+                    let history = body.get("input").or_else(|| body.get("messages")).unwrap();
+                    assert_eq!(history.as_array().unwrap().len(), 2, "{case}: {history}");
+                    assert!(!history.to_string().contains("call_1"), "{case}: {history}");
+                }
+            }
         })
         .await;
 }
@@ -2840,10 +3932,6 @@ async fn custom_provider_driver_registered_via_app_ai_extend() {
     .await;
 }
 
-// ---------------------------------------------------------------------------
-// 8. Database conversations (SQLite)
-// ---------------------------------------------------------------------------
-
 #[cfg(feature = "database-sqlite")]
 #[tokio::test]
 async fn database_conversations_persist_turns_and_enforce_ownership() {
@@ -3030,12 +4118,6 @@ async fn database_conversations_persist_turns_and_enforce_ownership() {
     .await;
 }
 
-// ---------------------------------------------------------------------------
-// 8b. Ergonomics: declarative struct `#[ai::agent]`, infallible `#[ai::tool]`,
-//     mixed `ai::tools![...]`, single-item `.tool`/`.stop_when`/`.middleware`/
-//     `without_any_tools()`, `Response` Display/AsRef/IntoResponse, typed `Agent::fake()`
-// ---------------------------------------------------------------------------
-
 /// Multiply two integers without returning a `Result`.
 #[ai::tool]
 async fn multiply_infallible(a: i64, b: i64) -> i64 {
@@ -3178,10 +4260,6 @@ async fn ergonomics_declarative_agent_infallible_tools_single_items_and_typed_fa
     })
     .await;
 }
-
-// ---------------------------------------------------------------------------
-// 9. Live OpenAI Responses API smoke test (ignored by default; needs OPENAI_API_KEY)
-// ---------------------------------------------------------------------------
 
 #[derive(Default)]
 struct LiveMathAgent;
@@ -4319,9 +5397,357 @@ async fn attachment_helpers_resolve_base_path_storage_disk_and_overrides() {
     .await;
 }
 
-// ---------------------------------------------------------------------------
-// Embeddings
-// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn conversation_persistence_keeps_storage_and_path_attachment_references() {
+    use base64::Engine as _;
+
+    #[derive(Clone)]
+    struct CaptureAttachments {
+        calls: Arc<std::sync::Mutex<Vec<Vec<ai::Message>>>>,
+    }
+
+    impl TextProvider for CaptureAttachments {
+        async fn stream_step(&self, request: &StepRequest) -> Result<StepStream> {
+            let mut calls = self.calls.lock().unwrap();
+            let call_index = calls.len();
+            calls.push(request.messages.clone());
+            drop(calls);
+
+            let response = if call_index == 0 {
+                let mut step = StepResponse::text("", &request.provider, &request.model);
+                step.finish_reason = ai::FinishReason::ToolCalls;
+                step.tool_calls = vec![ai::ToolCall {
+                    id: "call_1".into(),
+                    result_id: None,
+                    name: "fetch_scan".into(),
+                    arguments: json!({}),
+                }];
+                step
+            } else {
+                StepResponse::text("ok", &request.provider, &request.model)
+            };
+            Ok(Box::pin(futures_util::stream::iter([Ok(StepEvent::Finish(response))])))
+        }
+    }
+
+    #[ai::tool]
+    async fn fetch_scan() -> Result<ToolOutput> {
+        Ok(ToolOutput::Content(vec![
+            ai::ContentPart::Text {
+                text: "Here is the scan.".into(),
+            },
+            ai::ContentPart::Attachment(ai::Attachment::from_storage("invoices/scan.png")),
+        ]))
+    }
+
+    fn find_tool_attachment(msg: &ai::Message) -> &ai::Attachment {
+        msg.content
+            .iter()
+            .find_map(|part| match part {
+                ai::ContentPart::ToolResult(result) => match &result.output {
+                    ToolOutput::Content(parts) => parts.iter().find_map(|nested| match nested {
+                        ai::ContentPart::Attachment(attachment) => Some(attachment),
+                        _ => None,
+                    }),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("tool attachment present")
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let resources = dir.path().join("resources");
+    std::fs::create_dir_all(&resources).expect("create resources");
+    std::fs::write(resources.join("terms.txt"), b"hello terms").expect("write terms");
+
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let provider = CaptureAttachments {
+        calls: Arc::clone(&calls),
+    };
+    let route_provider = provider.clone();
+
+    let app = Application::configure()
+        .for_testing(dir.path())
+        .with_config(|config, _| {
+            config.set(Ai::default());
+            config.database.default = "primary".into();
+            let mut conn = laravel::config::database::ConnectionConfig::new("sqlite::memory:");
+            conn.max_connections = 1;
+            config.database.connections.insert("primary".into(), conn);
+        })
+        .with_routing(move |routes, _| {
+            routes.api(move |route| {
+                #[derive(serde::Deserialize, laravel::validation::Validate)]
+                #[validate(anyone)]
+                struct ChatUpload {
+                    #[validate(required)]
+                    upload: laravel::http::UploadedFile,
+                }
+                route.post("/chat", move |request: laravel::http::Request| {
+                    let route_provider = route_provider.clone();
+                    async move {
+                        let input: ChatUpload = request.validate().await?;
+                        let reply = ai::prompt("Inspect these files.")
+                            .for_user(("users", 1))
+                            .provider(ai::custom_provider(route_provider))
+                            .tool(fetch_scan::tool())
+                            .attach(ai::Attachment::from_storage("invoices/2026-04.pdf"))
+                            .attach(ai::Attachment::from_path("resources/terms.txt"))
+                            .attach(ai::Attachment::from_upload(&input.upload))
+                            .await?;
+                        Ok::<_, laravel::Error>(reply.conversation_id.unwrap_or_default())
+                    }
+                });
+            });
+        })
+        .create();
+
+    app.scope(async || {
+        mod ai_tables_migration {
+            laravel::ai::tables!();
+        }
+
+        laravel::db::transaction(async |tx| ai_tables_migration::migrate(tx).await)
+            .await
+            .expect("migrate ai tables");
+
+        laravel::storage::put("invoices/2026-04.pdf", b"%PDF-1.4")
+            .await
+            .expect("put invoice");
+        laravel::storage::put("invoices/scan.png", b"png-v1")
+            .await
+            .expect("put scan v1");
+    })
+    .await;
+
+    let conv_id = app
+        .post("/api/chat")
+        .attach(
+            "upload",
+            laravel::http::client::Attachment::from_data(b"uploaded-bytes".to_vec(), "note.txt").mime("text/plain"),
+        )
+        .await
+        .assert_ok()
+        .text();
+    assert!(!conv_id.is_empty());
+
+    let upload_b64 = base64::engine::general_purpose::STANDARD.encode(b"uploaded-bytes");
+    let scan_v1_b64 = base64::engine::general_purpose::STANDARD.encode(b"png-v1");
+    let scan_v2_b64 = base64::engine::general_purpose::STANDARD.encode(b"png-v2");
+
+    {
+        let recorded = calls.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        let turn1_user_atts: Vec<&ai::Attachment> = recorded[0][0].attachments().collect();
+        assert_eq!(turn1_user_atts.len(), 3);
+        assert!(
+            turn1_user_atts
+                .iter()
+                .all(|a| matches!(a.source, ai::AttachmentSource::Base64 { .. }))
+        );
+        let turn1_tool = recorded[1].iter().find(|m| m.role == ai::Role::Tool).expect("tool msg");
+        assert!(matches!(
+            &find_tool_attachment(turn1_tool).source,
+            ai::AttachmentSource::Base64 { data } if data == &scan_v1_b64
+        ));
+    }
+
+    app.scope(async || {
+        #[derive(laravel::db::FromRow)]
+        struct StoredRow {
+            role: String,
+            payload: String,
+        }
+
+        let rows = laravel::db::table("agent_conversation_messages")
+            .select(["role", "payload"])
+            .filter(laravel::db::col("conversation_id").eq(conv_id.as_str()))
+            .order_by(laravel::db::col("id").asc())
+            .get::<StoredRow>()
+            .await
+            .expect("query stored messages");
+
+        let user_row = rows.iter().find(|r| r.role == "user").expect("stored user message");
+        let message: ai::Message = serde_json::from_str(&user_row.payload).expect("deserialize stored user message");
+        let attachments: Vec<&ai::Attachment> = message.attachments().collect();
+        assert_eq!(attachments.len(), 3);
+        assert!(matches!(
+            &attachments[0].source,
+            ai::AttachmentSource::Storage { disk: Some(disk), path } if disk == "local" && path == "invoices/2026-04.pdf"
+        ));
+        assert!(matches!(
+            &attachments[1].source,
+            ai::AttachmentSource::Path { path } if path == std::path::Path::new("resources/terms.txt")
+        ));
+        assert!(matches!(
+            &attachments[2].source,
+            ai::AttachmentSource::Base64 { data } if data == &upload_b64
+        ));
+
+        let tool_row = rows.iter().find(|r| r.role == "tool").expect("stored tool message");
+        let tool_message: ai::Message =
+            serde_json::from_str(&tool_row.payload).expect("deserialize stored tool message");
+        assert!(matches!(
+            &find_tool_attachment(&tool_message).source,
+            ai::AttachmentSource::Storage { disk: Some(disk), path } if disk == "local" && path == "invoices/scan.png"
+        ));
+
+        // Replace the stored file before turn 2 to verify resumed turns re-read it.
+        laravel::storage::put("invoices/scan.png", b"png-v2")
+            .await
+            .expect("put scan v2");
+
+        ai::prompt("Follow up")
+            .for_user(("users", 1))
+            .continue_conversation(&conv_id)
+            .provider(ai::custom_provider(provider))
+            .await
+            .expect("second turn resolves stored references");
+    })
+    .await;
+
+    let recorded = calls.lock().unwrap();
+    assert_eq!(recorded.len(), 3);
+    let turn2_user_atts: Vec<&ai::Attachment> = recorded[2][0].attachments().collect();
+    assert_eq!(turn2_user_atts.len(), 3);
+    assert!(
+        turn2_user_atts
+            .iter()
+            .all(|a| matches!(a.source, ai::AttachmentSource::Base64 { .. }))
+    );
+    let turn2_tool = recorded[2].iter().find(|m| m.role == ai::Role::Tool).expect("tool msg");
+    assert!(matches!(
+        &find_tool_attachment(turn2_tool).source,
+        ai::AttachmentSource::Base64 { data } if data == &scan_v2_b64
+    ));
+}
+
+#[tokio::test]
+async fn resumed_conversation_replaces_missing_files_with_a_note() {
+    #[derive(Clone, Default)]
+    struct CaptureMessages {
+        calls: Arc<std::sync::Mutex<Vec<Vec<ai::Message>>>>,
+    }
+
+    impl TextProvider for CaptureMessages {
+        async fn stream_step(&self, request: &StepRequest) -> Result<StepStream> {
+            let mut calls = self.calls.lock().unwrap();
+            calls.push(request.messages.clone());
+            let mut step = StepResponse::text("ok", &request.provider, &request.model);
+            if calls.len() == 1 {
+                step.finish_reason = ai::FinishReason::ToolCalls;
+                step.tool_calls = vec![ai::ToolCall {
+                    id: "call_1".into(),
+                    result_id: None,
+                    name: "fetch_scan".into(),
+                    arguments: json!({}),
+                }];
+            }
+            Ok(Box::pin(futures_util::stream::iter([Ok(StepEvent::Finish(step))])))
+        }
+    }
+
+    #[ai::tool]
+    async fn fetch_scan() -> Result<ToolOutput> {
+        Ok(ToolOutput::Content(vec![ai::ContentPart::Attachment(
+            ai::Attachment::from_storage("scan.png"),
+        )]))
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("terms.txt"), b"terms").expect("write terms");
+    let provider = CaptureMessages::default();
+    let app = Application::configure()
+        .for_testing(dir.path())
+        .with_config(|config, _| {
+            config.set(Ai::default());
+            config.database.default = "primary".into();
+            let mut conn = laravel::config::database::ConnectionConfig::new("sqlite::memory:");
+            conn.max_connections = 1;
+            config.database.connections.insert("primary".into(), conn);
+        })
+        .create();
+
+    app.scope(async || {
+        mod ai_tables_migration {
+            laravel::ai::tables!();
+        }
+
+        laravel::db::transaction(async |tx| ai_tables_migration::migrate(tx).await)
+            .await
+            .expect("migrate ai tables");
+        for path in ["invoice.pdf", "scan.png", "kept.pdf"] {
+            laravel::storage::put(path, b"contents").await.expect("put file");
+        }
+
+        let first = ai::prompt("Inspect these files.")
+            .for_user(("users", 1))
+            .provider(ai::custom_provider(provider.clone()))
+            .tool(fetch_scan::tool())
+            .attach(ai::Attachment::from_storage("invoice.pdf"))
+            .attach(ai::Attachment::from_path("terms.txt"))
+            .attach(ai::Attachment::from_storage("kept.pdf"))
+            .await
+            .expect("first turn");
+        let conversation = first.conversation_id.expect("conversation id");
+
+        laravel::storage::delete("invoice.pdf").await.expect("delete invoice");
+        laravel::storage::delete("scan.png").await.expect("delete scan");
+        std::fs::remove_file(dir.path().join("terms.txt")).expect("delete terms");
+
+        ai::prompt("Follow up")
+            .for_user(("users", 1))
+            .continue_conversation(&conversation)
+            .provider(ai::custom_provider(provider.clone()))
+            .await
+            .expect("missing history files don't fail the turn");
+
+        let messages = provider.calls.lock().unwrap().last().unwrap().clone();
+        assert_eq!(
+            messages[0].text(),
+            "Inspect these files.[The attachment `invoice.pdf` is no longer available.]\
+             [The attachment `terms.txt` is no longer available.]"
+        );
+        let kept: Vec<_> = messages[0].attachments().collect();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].filename.as_deref(), Some("kept.pdf"));
+        let tool_result = messages.iter().flat_map(ai::Message::tool_results_iter).next().unwrap();
+        assert_eq!(
+            tool_result.output.as_text(),
+            "[The attachment `scan.png` is no longer available.]"
+        );
+
+        // The stored reference is untouched, so a restored file is sent again.
+        laravel::storage::put("invoice.pdf", b"contents")
+            .await
+            .expect("restore invoice");
+        ai::prompt("And now?")
+            .for_user(("users", 1))
+            .continue_conversation(&conversation)
+            .provider(ai::custom_provider(provider.clone()))
+            .await
+            .expect("restored file");
+        let messages = provider.calls.lock().unwrap().last().unwrap().clone();
+        assert_eq!(messages[0].attachments().count(), 2);
+
+        // A missing file on the new prompt still fails.
+        for attachment in [
+            ai::Attachment::from_storage("missing.pdf"),
+            ai::Attachment::from_path("missing.pdf"),
+        ] {
+            let error = ai::prompt("Read this.")
+                .for_user(("users", 1))
+                .continue_conversation(&conversation)
+                .provider(ai::custom_provider(provider.clone()))
+                .attach(attachment)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("missing.pdf"), "{error}");
+        }
+    })
+    .await;
+}
 
 fn encode_f32_base64(values: &[f32]) -> String {
     use base64::Engine as _;
@@ -4480,6 +5906,56 @@ async fn openai_embeddings_base64_wire_ordering_headers_and_options() {
         assert!(err.to_string().contains("only supports text embeddings"), "err: {err}");
     })
     .await;
+}
+
+#[tokio::test]
+async fn openai_compatible_sends_inline_attachments_and_rejects_remote_files() {
+    test_app()
+        .scope(async || {
+            let http = client::fake()
+                .with(
+                    "https://llm.test/v1/chat/completions",
+                    client::response().json(json!({
+                        "choices": [{ "message": { "content": "They match." }, "finish_reason": "stop" }],
+                    })),
+                )
+                .prevent_stray_requests();
+            let provider = || OpenAiCompatible::new("https://llm.test/v1").default_model("llama-3.3");
+
+            ai::prompt("Compare the invoice and voice note.")
+                .attach(ai::Attachment::from_bytes(b"%PDF", "application/pdf").name("invoice.pdf"))
+                .attach(ai::Attachment::from_bytes(b"ID3", "audio/mpeg"))
+                .provider(provider())
+                .await
+                .unwrap();
+
+            let body: Value = serde_json::from_slice(http.sent()[0].body()).unwrap();
+            assert_eq!(
+                body["messages"][0]["content"],
+                json!([
+                    { "type": "text", "text": "Compare the invoice and voice note." },
+                    {
+                        "type": "file",
+                        "file": { "filename": "invoice.pdf", "file_data": "data:application/pdf;base64,JVBERg==" }
+                    },
+                    { "type": "input_audio", "input_audio": { "format": "mp3", "data": "SUQz" } },
+                ])
+            );
+
+            let err = ai::prompt("Read the invoice.")
+                .attach(ai::Attachment::from_url(
+                    "https://example.com/invoice.pdf",
+                    "application/pdf",
+                ))
+                .provider(provider())
+                .stream()
+                .finish()
+                .await
+                .unwrap_err();
+            assert!(err.is::<ai::UnsupportedAttachment>(), "unexpected error: {err:?}");
+            http.assert_sent_count(1);
+        })
+        .await;
 }
 
 #[tokio::test]
@@ -6483,12 +7959,10 @@ async fn transcription_openai_gemini_eleven_and_failover() {
             .unwrap_err();
         assert!(err.to_string().contains("diarization"), "unexpected error: {err}");
 
-        // OpenAI plain transcription
         let oai = ai::transcribe(sample.clone()).language("en").await.unwrap();
         assert_eq!(oai.text, "Hello from OpenAI");
         assert_eq!(oai.usage.audio_seconds, Some(3.5));
 
-        // OpenAI diarized transcription
         let oai_diarized = ai::transcribe(sample.clone())
             .diarize()
             .model("gpt-4o-transcribe-diarize")
@@ -6552,6 +8026,100 @@ async fn transcription_openai_gemini_eleven_and_failover() {
 
         events_fake.assert_dispatched_times::<ai::events::TranscriptionGenerated>(6);
         events_fake.assert_dispatched_times::<ai::events::TranscriptionFailed>(1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn stored_audio_and_transcription_uploads_use_the_media_extension() {
+    let app = test_app();
+    app.scope(async || {
+        let _local = laravel::storage::fake("local");
+        let http = client::fake()
+            .with("https://openai.test/v1/audio/transcriptions", |_: &client::Request| {
+                client::response().json(json!({ "text": "ok" }))
+            })
+            .prevent_stray_requests();
+
+        for (mime, extension) in [
+            ("audio/aac", "aac"),
+            ("Audio/WebM;codecs=opus", "webm"),
+            ("audio/unknown", "bin"),
+        ] {
+            let _audio = ai::fake_audio().reply_with_mime(b"speech", mime);
+            let speech = ai::audio("Welcome.").await.unwrap();
+            let path = speech.store("clips").await.unwrap();
+
+            ai::transcribe(ai::Attachment::from_bytes(speech.bytes(), speech.mime_type()))
+                .provider(OpenAi::with_api_key("test").base_url("https://openai.test/v1"))
+                .await
+                .unwrap();
+
+            assert!(path.ends_with(&format!(".{extension}")), "stored {mime} as {path}");
+            http.assert_sent(|req| req.files()[0].file_name() == format!("audio.{extension}"));
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn transcription_strips_mime_parameters_for_filename_and_part_type() {
+    let app = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_config(|cfg, _| {
+            let mut ai_config = laravel::config::ai::Ai::default();
+            ai_config.add_provider(
+                "openai",
+                laravel::config::ai::OpenAi::with_api_key("test-openai-key").base_url("https://openai.test/v1"),
+            );
+            ai_config.add_provider(
+                "eleven",
+                laravel::config::ai::ElevenLabs::with_api_key("test-eleven-key").base_url("https://eleven.test/v1"),
+            );
+            cfg.set(ai_config);
+        })
+        .create();
+
+    app.scope(async || {
+        let http = client::fake()
+            .with(
+                "https://openai.test/v1/audio/transcriptions",
+                |_req: &client::Request| client::response().json(json!({ "text": "ok" })),
+            )
+            .with("https://eleven.test/v1/speech-to-text*", |_req: &client::Request| {
+                client::response().json(json!({ "text": "ok" }))
+            })
+            .prevent_stray_requests();
+
+        ai::transcribe(ai::Attachment::from_bytes(b"webm", "audio/webm;codecs=opus"))
+            .provider("openai")
+            .await
+            .unwrap();
+        ai::transcribe(ai::Attachment::from_bytes(b"mp4", "Audio/MP4; codecs=mp4a.40.2"))
+            .provider("openai")
+            .await
+            .unwrap();
+        ai::transcribe(ai::Attachment::from_bytes(b"webm", "audio/webm;codecs=opus"))
+            .provider("eleven")
+            .await
+            .unwrap();
+
+        let sent = http.recorded();
+        let files: Vec<(&str, &str)> = sent
+            .iter()
+            .map(|(req, _)| {
+                let file = &req.files()[0];
+                (file.file_name(), file.content_type())
+            })
+            .collect();
+        assert_eq!(
+            files,
+            vec![
+                ("audio.webm", "audio/webm"),
+                ("audio.m4a", "audio/mp4"),
+                ("file.webm", "audio/webm"),
+            ]
+        );
     })
     .await;
 }
@@ -6643,7 +8211,6 @@ async fn media_fakes_and_direct_uploaded_file_attachments_work_across_ai_sdk() {
         classifications.assert_classified_times(1);
         prompts.assert_prompted::<ai::AnonymousAgent>(|r| r.text == "Describe this");
 
-        // Stray prevention works on all three media fakes
         let strict_img = ai::fake_images().prevent_stray_images();
         strict_img.assert_nothing_generated();
         assert!(ai::image("unscripted").await.is_err());
@@ -7536,7 +9103,6 @@ async fn anthropic_and_openai_sampling_tool_choice_none_citations_and_cloud_422(
             .await
             .expect("openai sync failed");
 
-        // Verify wire request bodies.
         let recorded = http_fake.recorded();
         let ant_body: Value = serde_json::from_slice(recorded[0].0.body()).unwrap();
         assert!(ant_body.get("temperature").is_none(), "Claude 5.x must omit temperature: {ant_body}");
@@ -7755,6 +9321,522 @@ async fn a_step_that_ends_while_its_tools_run_leaves_no_unanswered_calls() {
                 "Never mind.",
                 "Sure."
             ]
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn anthropic_thinking_and_sampling_follow_the_model_version_and_reasoning_effort() {
+    use ReasoningEffort as Effort;
+
+    let app = test_app();
+
+    app.scope(async || {
+        let http_fake = client::fake()
+            .with(
+                "https://sampling.anthropic.test/v1/messages",
+                anthropic_reply("end_turn", &json!([{ "type": "text", "text": "ok" }])),
+            )
+            .prevent_stray_requests();
+
+        let budget = json!({ "type": "enabled", "budget_tokens": 10240 });
+        let disabled = json!({ "type": "disabled" });
+        let adaptive = json!({ "type": "adaptive" });
+        for (model, effort, thinking, sampling) in [
+            ("claude-sonnet-4-20250514", Effort::High, &budget, false),
+            ("anthropic/claude-sonnet-4.5", Effort::High, &budget, false),
+            ("claude-haiku-4-5-20251001", Effort::ProviderDefault, &Value::Null, true),
+            ("claude-sonnet-4-6", Effort::None, &disabled, true),
+            ("claude-sonnet-4-6", Effort::High, &adaptive, false),
+            ("claude-opus-4-7", Effort::None, &disabled, false),
+            ("claude-opus-4-8", Effort::None, &disabled, false),
+            (
+                "us.anthropic.claude-opus-5-6-v1:0",
+                Effort::ProviderDefault,
+                &Value::Null,
+                false,
+            ),
+        ] {
+            ai::prompt("Classify this ticket.")
+                .provider(Anthropic::with_api_key("sk-ant-test").base_url("https://sampling.anthropic.test/v1"))
+                .model(model)
+                .reasoning(effort)
+                .temperature(0.0)
+                .top_p(0.5)
+                .await
+                .unwrap();
+
+            let body: Value = serde_json::from_slice(http_fake.sent().last().unwrap().body()).unwrap();
+            assert_eq!(&body["thinking"], thinking, "{model}");
+            assert_eq!(body.get("temperature"), sampling.then_some(&json!(0.0)), "{model}");
+            assert_eq!(body.get("top_p"), sampling.then_some(&json!(0.5)), "{model}");
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn filtered_out_step_tools_are_not_executed() {
+    struct DropRefund;
+
+    impl ai::Middleware for DropRefund {
+        async fn handle(&self, step: PendingStep, next: ai::Next) -> Result<StepResult> {
+            next.run(step.without_tools(["refund_order"])).await
+        }
+    }
+
+    let app = test_app();
+    app.scope(async || {
+        let refund_calls = Arc::new(AtomicUsize::new(0));
+        let make_tools = |require_approval: bool| {
+            let calls = Arc::clone(&refund_calls);
+            let lookup = Tool::dynamic(
+                "lookup_order",
+                "Look up an order.",
+                json!({ "type": "object", "properties": { "id": { "type": "integer" } } }),
+                |_ctx, _args| async move { Ok(ToolOutput::Text("Order #42".into())) },
+            );
+            let refund = Tool::dynamic(
+                "refund_order",
+                "Refund an order.",
+                json!({ "type": "object", "properties": { "id": { "type": "integer" } } }),
+                move |_ctx, _args| {
+                    let calls = Arc::clone(&calls);
+                    async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        Ok(ToolOutput::Text("Refunded".into()))
+                    }
+                },
+            );
+            let refund = if require_approval {
+                refund.require_approval("Confirm refund")
+            } else {
+                refund
+            };
+            Tools::new().with(lookup).with(refund)
+        };
+
+        // 1. `prepare_step` with `only_tools` rejects calls to excluded tools, even if they require approval...
+        let _fake = ai::fake().script::<AnonymousAgent>([Reply::call("refund_order", json!({ "id": 42 }))]);
+        let error = ai::agent("Support agent.")
+            .tools(make_tools(true))
+            .prepare_step(|step| async move { Ok(step.only_tools(["lookup_order"])) })
+            .prompt("Where is order #42?")
+            .await
+            .unwrap_err();
+        assert!(error.is::<ai::NoSuchTool>());
+        assert_eq!(refund_calls.load(Ordering::SeqCst), 0);
+
+        // 2. `repair_unknown_tools` treats excluded tools as unavailable and feeds back only active tools...
+        let _fake = ai::fake().script::<AnonymousAgent>([
+            Reply::call("refund_order", json!({ "id": 42 })),
+            Reply::text("Cannot refund on this step."),
+        ]);
+        let response = ai::agent("Support agent.")
+            .tools(make_tools(false))
+            .prepare_step(|step| async move { Ok(step.only_tools(["lookup_order"])) })
+            .prompt("Where is order #42?")
+            .repair_unknown_tools(true)
+            .await
+            .unwrap();
+        assert_eq!(response.output, "Cannot refund on this step.");
+        assert_eq!(refund_calls.load(Ordering::SeqCst), 0);
+        let first_result = &response.steps[0].tool_results[0];
+        assert!(first_result.failed);
+        assert!(first_result.output.as_text().contains("Available tools: lookup_order."));
+
+        // 3. Step middleware narrowing tools also blocks execution of removed tools...
+        let _fake = ai::fake().script::<AnonymousAgent>([Reply::call("refund_order", json!({ "id": 42 }))]);
+        let error = ai::agent("Support agent.")
+            .tools(make_tools(false))
+            .middleware(ai::middleware![DropRefund])
+            .prompt("Where is order #42?")
+            .await
+            .unwrap_err();
+        assert!(error.is::<ai::NoSuchTool>());
+        assert_eq!(refund_calls.load(Ordering::SeqCst), 0);
+    })
+    .await;
+}
+
+#[cfg(feature = "database-sqlite")]
+#[tokio::test]
+async fn prune_conversations_handles_more_expired_rows_than_sql_variable_limit() {
+    use laravel::config::database::ConnectionConfig;
+    use laravel::time::ToSpan;
+
+    const EXPIRED: u64 = 32_767;
+
+    let app = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_config(|config, _| {
+            config.set(Ai::default());
+            config.database.default = "primary".into();
+            let mut conn = ConnectionConfig::new("sqlite::memory:");
+            conn.max_connections = 1;
+            config.database.connections.insert("primary".into(), conn);
+        })
+        .create();
+
+    app.scope(async || {
+        mod ai_tables_migration {
+            laravel::ai::tables!();
+        }
+
+        laravel::db::transaction(async |tx| ai_tables_migration::migrate(tx).await)
+            .await
+            .unwrap();
+
+        let now = laravel::now().timestamp();
+        let old = now - jiff::SignedDuration::from_hours(40 * 24);
+
+        // Insert 32,767 expired conversations (exceeding SQLite's 32,766 bind limit) plus one recent conversation.
+        let expired = EXPIRED as i64;
+        laravel::db::query!(
+            "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < {expired}) \
+             INSERT INTO agent_conversations (id, participant_type, participant_id, title, created_at, updated_at) \
+             SELECT printf('expired-%05d', n), 'users', '1', 'Old', {old}, {old} FROM seq"
+        )
+        .statement()
+        .await
+        .unwrap();
+
+        laravel::db::table("agent_conversations")
+            .insert(laravel::db::values! {
+                id: "recent-1",
+                participant_type: "users",
+                participant_id: "1",
+                title: "Recent",
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+
+        laravel::db::query!(
+            "INSERT INTO agent_conversation_messages (conversation_id, agent, role, status, content, payload, created_at) \
+             VALUES ('expired-00001', 'bot', 'user', 'completed', 'hi', '{{}}', {old}), \
+                    ('expired-32767', 'bot', 'user', 'completed', 'hi', '{{}}', {old}), \
+                    ('recent-1', 'bot', 'user', 'completed', 'hi', '{{}}', {now})"
+        )
+        .statement()
+        .await
+        .unwrap();
+
+        let deleted = ai::prune_conversations(30.days()).await.unwrap();
+        assert_eq!(deleted, EXPIRED);
+
+        assert_eq!(laravel::db::table("agent_conversations").count().await.unwrap(), 1);
+        assert_eq!(
+            laravel::db::table("agent_conversation_messages").count().await.unwrap(),
+            1
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn multimodal_tool_output_sends_resolved_attachments_across_providers() {
+    test_app()
+        .scope(async || {
+            let png = b"\x89PNG\r\n\x1a\nfake";
+            let png_b64 = "iVBORw0KGgpmYWtl";
+            let _disk = laravel::storage::fake("local");
+            laravel::storage::put("returns/42.png", png.as_slice()).await.unwrap();
+
+            let view_photo = || {
+                Tool::dynamic("view_photo", "Show a return photo.", json!({ "type": "object" }), |_ctx, args| async move {
+                    let path = args["path"].as_str().unwrap_or("returns/42.png");
+                    Ok(ToolOutput::content(vec![
+                        ai::ContentPart::Text {
+                            text: "Photo for return #42".into(),
+                        },
+                        ai::ContentPart::Attachment(ai::Attachment::from_storage(path)),
+                    ]))
+                })
+            };
+
+            let http = client::fake()
+                .with(
+                    "https://mm-anthropic.test/v1/messages",
+                    client::sequence()
+                        .push(client::response().json(json!({
+                            "id": "msg_1",
+                            "model": "claude-sonnet-5",
+                            "stop_reason": "tool_use",
+                            "content": [{ "type": "tool_use", "id": "toolu_1", "name": "view_photo", "input": {} }],
+                            "usage": { "input_tokens": 5, "output_tokens": 5 }
+                        })))
+                        .push(client::response().json(json!({
+                            "id": "msg_2",
+                            "model": "claude-sonnet-5",
+                            "stop_reason": "end_turn",
+                            "content": [{ "type": "text", "text": "Looks damaged." }],
+                            "usage": { "input_tokens": 10, "output_tokens": 4 }
+                        })))
+                        .push(client::response().json(json!({
+                            "id": "msg_3",
+                            "model": "claude-sonnet-5",
+                            "stop_reason": "tool_use",
+                            "content": [{ "type": "tool_use", "id": "toolu_2", "name": "view_photo", "input": { "path": "returns/missing.png" } }],
+                            "usage": { "input_tokens": 5, "output_tokens": 5 }
+                        }))),
+                )
+                .with(
+                    "https://mm-openai.test/v1/responses",
+                    client::sequence()
+                        .push(client::response().json(json!({
+                            "id": "resp_1",
+                            "model": "gpt-5",
+                            "status": "completed",
+                            "output": [{ "type": "function_call", "call_id": "call_oai", "name": "view_photo", "arguments": "{}" }],
+                            "usage": { "input_tokens": 5, "output_tokens": 5 }
+                        })))
+                        .push(client::response().json(json!({
+                            "id": "resp_2",
+                            "model": "gpt-5",
+                            "status": "completed",
+                            "output": [{ "type": "message", "content": [{ "type": "output_text", "text": "Looks damaged." }] }],
+                            "usage": { "input_tokens": 10, "output_tokens": 4 }
+                        }))),
+                )
+                .with(
+                    "https://mm-gemini.test/v1beta/interactions",
+                    client::sequence()
+                        .push(client::response().json(json!({
+                            "id": "int_1",
+                            "status": "completed",
+                            "steps": [{ "type": "function_call", "id": "call_gem", "name": "view_photo", "arguments": {} }],
+                            "usage": { "total_input_tokens": 5, "total_output_tokens": 5 }
+                        })))
+                        .push(client::response().json(json!({
+                            "id": "int_2",
+                            "status": "completed",
+                            "steps": [{ "type": "model_output", "content": [{ "type": "text", "text": "Looks damaged." }] }],
+                            "usage": { "total_input_tokens": 10, "total_output_tokens": 4 }
+                        }))),
+                )
+                .with(
+                    "https://mm-compat.test/v1/chat/completions",
+                    client::sequence()
+                        .push(client::response().json(json!({
+                            "id": "chatcmpl-1",
+                            "model": "llama-3.3",
+                            "choices": [{
+                                "index": 0,
+                                "message": {
+                                    "role": "assistant",
+                                    "tool_calls": [{ "id": "call_compat", "type": "function", "function": { "name": "view_photo", "arguments": "{}" } }]
+                                },
+                                "finish_reason": "tool_calls"
+                            }],
+                            "usage": { "prompt_tokens": 5, "completion_tokens": 5 }
+                        })))
+                        .push(client::response().json(json!({
+                            "id": "chatcmpl-2",
+                            "model": "llama-3.3",
+                            "choices": [{
+                                "index": 0,
+                                "message": { "role": "assistant", "content": "Looks damaged." },
+                                "finish_reason": "stop"
+                            }],
+                            "usage": { "prompt_tokens": 10, "completion_tokens": 4 }
+                        }))),
+                )
+                .prevent_stray_requests();
+
+            // Anthropic
+            let ant = ai::prompt("Inspect return #42")
+                .provider(Anthropic::with_api_key("sk-ant-test").base_url("https://mm-anthropic.test/v1"))
+                .tool(view_photo())
+                .await
+                .unwrap();
+            assert_eq!(ant.output, "Looks damaged.");
+
+            // OpenAI Responses
+            let oai = ai::prompt("Inspect return #42")
+                .provider(OpenAi::with_api_key("sk-oai-test").base_url("https://mm-openai.test/v1"))
+                .tool(view_photo())
+                .await
+                .unwrap();
+            assert_eq!(oai.output, "Looks damaged.");
+
+            // Gemini Interactions
+            let gem = ai::prompt("Inspect return #42")
+                .provider(Gemini::with_api_key("gem-key").base_url("https://mm-gemini.test/v1beta"))
+                .tool(view_photo())
+                .await
+                .unwrap();
+            assert_eq!(gem.output, "Looks damaged.");
+
+            // OpenAI-compatible Chat Completions
+            let compat = ai::prompt("Inspect return #42")
+                .provider(OpenAiCompatible::new("https://mm-compat.test/v1").default_model("llama-3.3"))
+                .tool(view_photo())
+                .await
+                .unwrap();
+            assert_eq!(compat.output, "Looks damaged.");
+
+            // Missing storage path inside ToolOutput::Content surfaces an error instead of silently dropping it.
+            let missing_err = ai::prompt("Inspect missing return")
+                .provider(Anthropic::with_api_key("sk-ant-test").base_url("https://mm-anthropic.test/v1"))
+                .tool(view_photo())
+                .await
+                .unwrap_err();
+            assert!(
+                missing_err.to_string().contains("returns/missing.png"),
+                "expected missing storage path error, got: {missing_err}"
+            );
+
+            let sent = http.sent();
+            let body = |index: usize| serde_json::from_slice::<Value>(sent[index].body()).unwrap();
+
+            // Anthropic step 2: tool_result.content is a block array with text + base64 image.
+            let ant_step2 = body(1);
+            let ant_result = &ant_step2["messages"][2]["content"][0];
+            assert_eq!(ant_result["type"], "tool_result");
+            assert_eq!(
+                ant_result["content"],
+                json!([
+                    { "type": "text", "text": "Photo for return #42" },
+                    { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": png_b64 } }
+                ])
+            );
+
+            // OpenAI step 2: function_call_output.output is a content array with input_text + input_image.
+            let oai_step2 = body(3);
+            let oai_result = &oai_step2["input"][0];
+            assert_eq!(oai_result["type"], "function_call_output");
+            assert_eq!(
+                oai_result["output"],
+                json!([
+                    { "type": "input_text", "text": "Photo for return #42" },
+                    { "type": "input_image", "image_url": format!("data:image/png;base64,{png_b64}") }
+                ])
+            );
+
+            // Gemini step 2: function_result.result has text + image blocks.
+            let gem_step2 = body(5);
+            let gem_result = gem_step2["input"].as_array().unwrap().last().unwrap();
+            assert_eq!(gem_result["type"], "function_result");
+            assert_eq!(
+                gem_result["result"],
+                json!([
+                    { "type": "text", "text": "Photo for return #42" },
+                    { "type": "image", "mime_type": "image/png", "data": png_b64 }
+                ])
+            );
+
+            // OpenAI-compatible step 2: text in role:tool followed by image_url in role:user.
+            let compat_step2 = body(7);
+            let compat_msgs = compat_step2["messages"].as_array().unwrap();
+            assert_eq!(compat_msgs[2]["role"], "tool");
+            assert_eq!(compat_msgs[2]["content"], "Photo for return #42");
+            assert_eq!(
+                compat_msgs[3],
+                json!({
+                    "role": "user",
+                    "content": [{ "type": "image_url", "image_url": { "url": format!("data:image/png;base64,{png_b64}") } }]
+                })
+            );
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn system_messages_are_sent_by_anthropic_openai_and_gemini() {
+    let app = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .create();
+
+    app.scope(async || {
+        let anthropic_response = json!({
+            "id": "msg_1",
+            "model": "claude-sonnet-5-5",
+            "content": [{ "type": "text", "text": "Oui." }],
+            "stop_reason": "end_turn",
+            "usage": { "input_tokens": 1, "output_tokens": 1 }
+        });
+        let openai_response = json!({
+            "id": "resp_1",
+            "model": "gpt-6-luna",
+            "status": "completed",
+            "output": [{ "type": "message", "content": [{ "type": "output_text", "text": "Oui." }] }],
+            "usage": { "input_tokens": 1, "output_tokens": 1 }
+        });
+        let gemini_response = json!({
+            "id": "inter_1",
+            "status": "completed",
+            "outputs": [{ "type": "text", "text": "Oui." }],
+            "usage": { "total_input_tokens": 1, "total_output_tokens": 1 }
+        });
+
+        let http = client::fake()
+            .with(
+                "https://api.anthropic.com/v1/messages",
+                client::response().json(&anthropic_response),
+            )
+            .with(
+                "https://api.openai.com/v1/responses",
+                client::response().json(&openai_response),
+            )
+            .with(
+                "https://generativelanguage.googleapis.com/v1beta/interactions",
+                client::response().json(&gemini_response),
+            )
+            .prevent_stray_requests();
+
+        ai::prompt("Hi")
+            .messages(vec![Message::system("Always answer in French.")])
+            .provider(Anthropic::with_api_key("sk-ant-test"))
+            .await
+            .unwrap();
+
+        ai::agent("Be concise.")
+            .cache_instructions(true)
+            .prompt("Hi")
+            .messages(vec![Message::system("Always answer in French.")])
+            .provider(Anthropic::with_api_key("sk-ant-test"))
+            .await
+            .unwrap();
+
+        ai::agent("Be concise.")
+            .prompt("Hi")
+            .messages(vec![Message::system("Always answer in French.")])
+            .provider(OpenAi::with_api_key("sk-openai-test"))
+            .await
+            .unwrap();
+
+        ai::agent("Be concise.")
+            .prompt("Hi")
+            .messages(vec![Message::system("Always answer in French.")])
+            .provider(Gemini::with_api_key("gem-test-key"))
+            .await
+            .unwrap();
+
+        let bodies: Vec<Value> = http
+            .sent()
+            .into_iter()
+            .map(|request| serde_json::from_slice(request.body()).unwrap())
+            .collect();
+
+        assert_eq!(bodies[0]["system"], json!("Always answer in French."));
+        assert_eq!(
+            bodies[1]["system"],
+            json!([{
+                "type": "text",
+                "text": "Be concise.\n\nAlways answer in French.",
+                "cache_control": { "type": "ephemeral" }
+            }])
+        );
+        assert_eq!(
+            bodies[2]["instructions"],
+            json!("Be concise.\n\nAlways answer in French.")
+        );
+        assert_eq!(
+            bodies[3]["system_instruction"],
+            json!("Be concise.\n\nAlways answer in French.")
         );
     })
     .await;

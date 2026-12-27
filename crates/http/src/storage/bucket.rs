@@ -14,6 +14,8 @@ const MAX_PARTS: usize = 10_000;
 /// The most objects that one request may delete.
 const MAX_DELETES: usize = 1000;
 
+pub(super) const MAX_SERVER_SIDE_COPY_SIZE: u64 = 5 * 1024 * 1024 * 1024;
+
 /// An object's metadata, from a `HEAD` request.
 pub(super) struct Head {
     pub metadata: Metadata,
@@ -153,7 +155,7 @@ pub(super) trait Bucket: Clone + Send + Sync + 'static {
                 key,
                 id: Some(self.start_upload(key).await?),
             };
-            let id = upload.id.clone().expect("the upload is active");
+            let id = upload.id.as_deref().expect("the upload is active");
             let mut etags = Vec::new();
             let mut part = Some(first);
             while let Some(body) = part {
@@ -162,10 +164,10 @@ pub(super) trait Bucket: Clone + Send + Sync + 'static {
                         "streaming writes to a bucket are limited to 10,000 eight-MiB parts",
                     ));
                 }
-                etags.push(self.upload_part(key, &id, etags.len() + 1, body).await?);
+                etags.push(self.upload_part(key, id, etags.len() + 1, body).await?);
                 part = parts.try_next().await?;
             }
-            self.complete_upload(key, &id, &etags).await?;
+            self.complete_upload(key, id, &etags).await?;
             upload.id = None;
 
             Ok(())
@@ -299,6 +301,10 @@ pub(super) fn backend(error: impl std::error::Error + Send + Sync + 'static) -> 
 
 pub(super) fn invalid_response(reason: &str) -> Error {
     backend(std::io::Error::other(format!("the bucket {reason}")))
+}
+
+pub(super) fn should_stream_copy(code: Option<&str>) -> bool {
+    matches!(code, Some("AccessDenied" | "NotImplemented"))
 }
 
 /// A key that the bucket refused to delete, from an error in its response to a batch. An error

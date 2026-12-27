@@ -318,6 +318,26 @@ async fn templates_translate_text_and_escape_the_replacements() {
     );
 }
 
+#[cfg(feature = "minijinja")]
+#[tokio::test]
+async fn translation_placeholders_show_nothing_for_none() {
+    let root = root(
+        "nullable",
+        &[(
+            "resources/views/receipt.html",
+            r#"{{ __("[:notes]", notes=notes) }} {{ trans_choice(2, "item", ":count items [:notes]", notes=notes) }}"#,
+        )],
+    );
+
+    let html = configure(&root)
+        .create()
+        .scope(async || laravel::view::view("receipt", laravel::view::data! { notes => None::<&str> }).render())
+        .await
+        .unwrap();
+
+    assert_eq!(html.into_string(), "[] 2 items []");
+}
+
 #[derive(Default)]
 struct Locales(Mutex<Vec<String>>);
 

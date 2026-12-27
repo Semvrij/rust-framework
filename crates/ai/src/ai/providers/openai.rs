@@ -7,7 +7,7 @@ use futures_util::future::BoxFuture;
 use serde_json::{Map, Value, json};
 
 use super::{
-    image_mime_for_format, map_http_error, map_laravel_cloud_http_error, parse_openai_audio_response,
+    TimeLimit, image_mime_for_format, map_http_error, map_laravel_cloud_http_error, parse_openai_audio_response,
     parse_openai_embeddings_response, parse_openai_image_response, parse_openai_transcription_response,
     push_form_value, redact_api_key, require_text_embedding_inputs,
 };
@@ -17,11 +17,12 @@ use crate::ai::embeddings::{EmbeddingProviderResponse, EmbeddingRequest};
 use crate::ai::error::ProviderError;
 use crate::ai::image::{ImageProviderResponse, ImageRequest, ImageSize};
 use crate::ai::message::{
-    AttachmentSource, Citation, ContentPart, FinishReason, Message, ReasoningEffort, ReplayBlock, Role, Usage,
+    Attachment, AttachmentSource, Citation, ContentPart, FinishReason, Message, ReasoningEffort, ReplayBlock, Role,
+    Usage,
 };
 use crate::ai::provider::{AudioProvider, EmbeddingProvider, ImageProvider, TextProvider, TranscriptionProvider};
 use crate::ai::step::{ResponseFormat, StepEvent, StepRequest, StepResponse, StepStream};
-use crate::ai::tool::{ProviderTool, ToolCall, ToolChoice, ToolDefinition};
+use crate::ai::tool::{ProviderTool, ToolCall, ToolChoice, ToolDefinition, ToolOutput};
 use crate::ai::transcription::{TranscriptionProviderResponse, TranscriptionRequest};
 use crate::http::client;
 use crate::{Error, Result};
@@ -33,6 +34,8 @@ pub(crate) struct OpenAiProvider {
     extra_headers: BTreeMap<String, String>,
     laravel_cloud_errors: bool,
     api_key_env: &'static str,
+    blocked_domains_key: &'static str,
+    option_keys: &'static [&'static str],
 }
 
 impl OpenAiProvider {
@@ -44,6 +47,8 @@ impl OpenAiProvider {
             extra_headers: BTreeMap::new(),
             laravel_cloud_errors: false,
             api_key_env: "OPENAI_API_KEY",
+            blocked_domains_key: "blocked_domains",
+            option_keys: &["openai"],
         }
     }
 
@@ -55,6 +60,8 @@ impl OpenAiProvider {
             extra_headers,
             laravel_cloud_errors: true,
             api_key_env: "LARAVEL_CLOUD_MODEL_GATEWAY_API_KEY",
+            blocked_domains_key: "blocked_domains",
+            option_keys: &["openai"],
         }
     }
 
@@ -66,6 +73,8 @@ impl OpenAiProvider {
             extra_headers,
             laravel_cloud_errors: false,
             api_key_env: "XAI_API_KEY",
+            blocked_domains_key: "excluded_domains",
+            option_keys: &["openai", "xai"],
         }
     }
 
@@ -122,7 +131,7 @@ impl OpenAiProvider {
             req = req.header(name, value);
         }
         if let Some(timeout) = request.timeout {
-            req = req.total_timeout(timeout);
+            req = req.time_limit(timeout);
         }
 
         let response = req.await?;
@@ -146,9 +155,7 @@ impl OpenAiProvider {
         body.insert("model".into(), json!(request.model));
         body.insert("stream".into(), json!(stream));
 
-        if let Some(instructions) = &request.instructions
-            && !instructions.is_empty()
-        {
+        if let Some(instructions) = super::system_instructions(request) {
             body.insert("instructions".into(), json!(instructions));
         }
 
@@ -183,7 +190,7 @@ impl OpenAiProvider {
         }
 
         if !request.tools.is_empty() {
-            let tools = encode_tools(&request.tools);
+            let tools = encode_tools(&request.tools, self.blocked_domains_key);
             if !tools.is_empty() {
                 body.insert("tools".into(), Value::Array(tools));
             }
@@ -203,12 +210,8 @@ impl OpenAiProvider {
             let mut format = Map::new();
             format.insert("type".into(), json!("json_schema"));
             format.insert("name".into(), json!(name));
-            let wire_schema = if *strict {
-                super::normalize_openai_strict_schema(schema)
-            } else {
-                schema.clone()
-            };
-            format.insert("schema".into(), wire_schema);
+            let (schema, strict) = super::openai_schema(schema, *strict);
+            format.insert("schema".into(), schema);
             format.insert("strict".into(), json!(strict));
             if let Some(desc) = description {
                 format.insert("description".into(), json!(desc));
@@ -216,9 +219,9 @@ impl OpenAiProvider {
             body.insert("text".into(), json!({ "format": Value::Object(format) }));
         }
 
-        if let Some(extra) = request.provider_options.for_provider("openai") {
-            for (key, value) in extra {
-                body.insert(key.clone(), value.clone());
+        for provider in self.option_keys {
+            if let Some(extra) = request.provider_options.for_provider(provider) {
+                body.extend(extra.clone());
             }
         }
 
@@ -239,7 +242,7 @@ impl OpenAiProvider {
         }
         req = req.json(body);
         if let Some(timeout) = request.timeout {
-            req = req.total_timeout(timeout);
+            req = req.time_limit(timeout);
         }
         Ok(req)
     }
@@ -301,25 +304,19 @@ impl OpenAiProvider {
                     &request.headers,
                 )
                 .json(Value::Object(body))
-                .total_timeout(request.timeout);
+                .time_limit(request.timeout);
             req.await?
         } else {
             let field = if is_gpt_image { "image[]" } else { "image" };
             let mut req = self
                 .apply_auth_headers(client::post(format!("{base}/images/edits")), api_key, &request.headers)
-                .total_timeout(request.timeout);
+                .time_limit(request.timeout);
 
             for attachment in &request.attachments {
-                let bytes = attachment.raw_bytes()?;
-                let filename = attachment.resolved_filename("image");
-                let part = client::Attachment::from_data(bytes, filename).mime(&attachment.media_type);
-                req = req.attach(field, part);
+                req = req.attach(field, attachment.multipart_part("image")?);
             }
             if let Some(mask) = &request.mask {
-                let bytes = mask.raw_bytes()?;
-                let filename = mask.resolved_filename("mask");
-                let part = client::Attachment::from_data(bytes, filename).mime(&mask.media_type);
-                req = req.attach("mask", part);
+                req = req.attach("mask", mask.multipart_part("mask")?);
             }
 
             let mut fields: Vec<(String, String)> = Vec::new();
@@ -389,7 +386,7 @@ impl OpenAiProvider {
         let response = self
             .apply_auth_headers(client::post(format!("{base}/audio/speech")), api_key, &request.headers)
             .json(Value::Object(body))
-            .total_timeout(request.timeout)
+            .time_limit(request.timeout)
             .await?;
 
         if !response.successful() {
@@ -427,9 +424,7 @@ impl OpenAiProvider {
 
         let api_key = self.api_key()?;
         let base = self.config.base_url.trim_end_matches('/');
-        let bytes = request.audio.raw_bytes()?;
-        let filename = request.audio.resolved_filename("audio");
-        let part = client::Attachment::from_data(bytes, filename).mime(&request.audio.media_type);
+        let part = request.audio.multipart_part("audio")?;
 
         let mut fields: Vec<(String, String)> = Vec::new();
         for (key, value) in &request.provider_options {
@@ -472,7 +467,7 @@ impl OpenAiProvider {
             )
             .attach("file", part)
             .form(&fields)
-            .total_timeout(request.timeout)
+            .time_limit(request.timeout)
             .await?;
 
         if !response.successful() {
@@ -616,9 +611,10 @@ struct OpenAiStreamState {
     tool_calls: Vec<ToolCall>,
     citations: Vec<Citation>,
     replay_blocks: Vec<ReplayBlock>,
-    usage: Usage,
+    raw_usage: Value,
     finish_reason: FinishReason,
     raw_finish_reason: Option<String>,
+    refused: bool,
     text_started: bool,
     reasoning_started: bool,
     pending_calls: BTreeMap<String, (String, String, String)>,
@@ -636,9 +632,10 @@ impl OpenAiStreamState {
             tool_calls: Vec::new(),
             citations: Vec::new(),
             replay_blocks: Vec::new(),
-            usage: Usage::default(),
+            raw_usage: Value::Null,
             finish_reason: FinishReason::Stop,
             raw_finish_reason: None,
+            refused: false,
             text_started: false,
             reasoning_started: false,
             pending_calls: BTreeMap::new(),
@@ -658,7 +655,8 @@ impl OpenAiStreamState {
                     }
                 }
             }
-            "response.output_text.delta" => {
+            "response.output_text.delta" | "response.refusal.delta" => {
+                self.refused |= kind == "response.refusal.delta";
                 let id = payload
                     .get("item_id")
                     .and_then(Value::as_str)
@@ -675,7 +673,7 @@ impl OpenAiStreamState {
                     delta: delta.to_owned(),
                 }));
             }
-            "response.output_text.done" => {
+            "response.output_text.done" | "response.refusal.done" => {
                 if self.text_started {
                     let id = payload
                         .get("item_id")
@@ -798,12 +796,13 @@ impl OpenAiStreamState {
                         self.response_id = Some(id.to_owned());
                     }
                     if let Some(usage) = resp.get("usage") {
-                        self.usage = parse_openai_usage(usage);
+                        self.raw_usage = usage.clone();
                     }
                     let status = resp.get("status").and_then(Value::as_str).unwrap_or("completed");
                     let incomplete_reason = resp.pointer("/incomplete_details/reason").and_then(Value::as_str);
                     self.raw_finish_reason = incomplete_reason.or(Some(status)).map(str::to_owned);
-                    self.finish_reason = map_openai_finish(status, incomplete_reason, !self.tool_calls.is_empty());
+                    self.finish_reason =
+                        map_openai_finish(status, incomplete_reason, !self.tool_calls.is_empty(), self.refused);
                 }
                 self.emit_finish(out);
             }
@@ -837,7 +836,8 @@ impl OpenAiStreamState {
             tool_calls: std::mem::take(&mut self.tool_calls),
             finish_reason: self.finish_reason,
             raw_finish_reason: self.raw_finish_reason.take(),
-            usage: self.usage.clone(),
+            usage: parse_openai_usage(&self.raw_usage),
+            raw_usage: self.raw_usage.take(),
             provider: self.provider.clone(),
             model: self.model.clone(),
             response_id: self.response_id.take(),
@@ -850,6 +850,7 @@ impl OpenAiStreamState {
 
 fn parse_response(provider: &str, fallback_model: &str, payload: &Value) -> StepResponse {
     let mut text = String::new();
+    let mut refused = false;
     let mut reasoning = String::new();
     let mut tool_calls = Vec::new();
     let mut replay_blocks = Vec::new();
@@ -861,7 +862,11 @@ fn parse_response(provider: &str, fallback_model: &str, payload: &Value) -> Step
                 "message" => {
                     if let Some(parts) = item.get("content").and_then(Value::as_array) {
                         for part in parts {
-                            if matches!(part.get("type").and_then(Value::as_str), Some("output_text" | "text")) {
+                            let kind = part.get("type").and_then(Value::as_str);
+                            if kind == Some("refusal") {
+                                refused = true;
+                                text.push_str(part["refusal"].as_str().unwrap_or_default());
+                            } else if matches!(kind, Some("output_text" | "text")) {
                                 if let Some(t) = part.get("text").and_then(Value::as_str) {
                                     text.push_str(t);
                                 }
@@ -910,10 +915,9 @@ fn parse_response(provider: &str, fallback_model: &str, payload: &Value) -> Step
     }
 
     let response_id = payload.get("id").and_then(Value::as_str).map(str::to_owned);
-    let usage = payload.get("usage").map(parse_openai_usage).unwrap_or_default();
     let status = payload.get("status").and_then(Value::as_str).unwrap_or("completed");
     let incomplete_reason = payload.pointer("/incomplete_details/reason").and_then(Value::as_str);
-    let finish_reason = map_openai_finish(status, incomplete_reason, !tool_calls.is_empty());
+    let finish_reason = map_openai_finish(status, incomplete_reason, !tool_calls.is_empty(), refused);
 
     StepResponse {
         text,
@@ -921,7 +925,8 @@ fn parse_response(provider: &str, fallback_model: &str, payload: &Value) -> Step
         tool_calls,
         finish_reason,
         raw_finish_reason: incomplete_reason.or(Some(status)).map(str::to_owned),
-        usage,
+        usage: parse_openai_usage(&payload["usage"]),
+        raw_usage: payload["usage"].clone(),
         provider: provider.to_owned(),
         model: payload
             .get("model")
@@ -956,43 +961,7 @@ fn encode_input(provider: &str, messages: &[Message]) -> Vec<Value> {
                             content.push(json!({ "type": "input_text", "text": text }));
                         }
                         ContentPart::Attachment(attachment) => {
-                            if attachment.is_image() {
-                                let url = match &attachment.source {
-                                    AttachmentSource::Base64 { data } => {
-                                        format!("data:{};base64,{data}", attachment.media_type)
-                                    }
-                                    AttachmentSource::Url { url } => url.clone(),
-                                    AttachmentSource::Path { .. }
-                                    | AttachmentSource::Storage { .. }
-                                    | AttachmentSource::Upload { .. } => {
-                                        unreachable!("attachments are resolved before provider dispatch")
-                                    }
-                                };
-                                content.push(json!({ "type": "input_image", "image_url": url }));
-                            } else {
-                                match &attachment.source {
-                                    AttachmentSource::Base64 { data } => {
-                                        let mut file = Map::new();
-                                        file.insert("type".into(), json!("input_file"));
-                                        file.insert(
-                                            "file_data".into(),
-                                            json!(format!("data:{};base64,{data}", attachment.media_type)),
-                                        );
-                                        if let Some(name) = &attachment.filename {
-                                            file.insert("filename".into(), json!(name));
-                                        }
-                                        content.push(Value::Object(file));
-                                    }
-                                    AttachmentSource::Url { url } => {
-                                        content.push(json!({ "type": "input_file", "file_url": url }));
-                                    }
-                                    AttachmentSource::Path { .. }
-                                    | AttachmentSource::Storage { .. }
-                                    | AttachmentSource::Upload { .. } => {
-                                        unreachable!("attachments are resolved before provider dispatch")
-                                    }
-                                }
-                            }
+                            content.push(encode_attachment_part(attachment));
                         }
                         _ => {}
                     }
@@ -1028,7 +997,7 @@ fn encode_input(provider: &str, messages: &[Message]) -> Vec<Value> {
                     items.push(json!({
                         "type": "function_call_output",
                         "call_id": result.result_id.as_deref().unwrap_or(&result.id),
-                        "output": result.output.as_text(),
+                        "output": encode_tool_output(&result.output),
                     }));
                 }
             }
@@ -1037,7 +1006,61 @@ fn encode_input(provider: &str, messages: &[Message]) -> Vec<Value> {
     items
 }
 
-fn encode_tools(tools: &[ToolDefinition]) -> Vec<Value> {
+fn encode_attachment_part(attachment: &Attachment) -> Value {
+    if attachment.is_image() {
+        let url = match &attachment.source {
+            AttachmentSource::Base64 { data } => format!("data:{};base64,{data}", attachment.media_type),
+            AttachmentSource::Url { url } => url.clone(),
+            AttachmentSource::Path { .. } | AttachmentSource::Storage { .. } | AttachmentSource::Upload { .. } => {
+                unreachable!("attachments are resolved before provider dispatch")
+            }
+        };
+        json!({ "type": "input_image", "image_url": url })
+    } else {
+        match &attachment.source {
+            AttachmentSource::Base64 { data } => {
+                let mut file = Map::new();
+                file.insert("type".into(), json!("input_file"));
+                file.insert(
+                    "file_data".into(),
+                    json!(format!("data:{};base64,{data}", attachment.media_type)),
+                );
+                if let Some(name) = &attachment.filename {
+                    file.insert("filename".into(), json!(name));
+                }
+                Value::Object(file)
+            }
+            AttachmentSource::Url { url } => json!({ "type": "input_file", "file_url": url }),
+            AttachmentSource::Path { .. } | AttachmentSource::Storage { .. } | AttachmentSource::Upload { .. } => {
+                unreachable!("attachments are resolved before provider dispatch")
+            }
+        }
+    }
+}
+
+fn encode_tool_output(output: &ToolOutput) -> Value {
+    if !output.has_attachments() {
+        return json!(output.as_text());
+    }
+    let ToolOutput::Content(parts) = output else {
+        unreachable!("only ToolOutput::Content has attachments");
+    };
+    let mut content = Vec::new();
+    for part in parts {
+        match part {
+            ContentPart::Text { text } if !text.is_empty() => {
+                content.push(json!({ "type": "input_text", "text": text }));
+            }
+            ContentPart::Attachment(attachment) => {
+                content.push(encode_attachment_part(attachment));
+            }
+            _ => {}
+        }
+    }
+    Value::Array(content)
+}
+
+fn encode_tools(tools: &[ToolDefinition], blocked_domains_key: &str) -> Vec<Value> {
     let mut out = Vec::new();
     for tool in tools {
         match tool {
@@ -1047,21 +1070,28 @@ fn encode_tools(tools: &[ToolDefinition]) -> Vec<Value> {
                 parameters,
                 strict,
             } => {
-                let wire_params = if *strict {
-                    super::normalize_openai_strict_schema(parameters)
-                } else {
-                    parameters.clone()
-                };
+                let (parameters, strict) = super::openai_schema(parameters, *strict);
                 out.push(json!({
                     "type": "function",
                     "name": name,
                     "description": description,
-                    "parameters": wire_params,
+                    "parameters": parameters,
                     "strict": strict,
                 }));
             }
-            ToolDefinition::Provider(ProviderTool::WebSearch { .. }) => {
-                out.push(json!({ "type": "web_search_preview" }));
+            ToolDefinition::Provider(ProviderTool::WebSearch {
+                allowed_domains,
+                blocked_domains,
+                ..
+            }) => {
+                let mut search = json!({ "type": "web_search" });
+                if !allowed_domains.is_empty() {
+                    search["filters"]["allowed_domains"] = json!(allowed_domains);
+                }
+                if !blocked_domains.is_empty() {
+                    search["filters"][blocked_domains_key] = json!(blocked_domains);
+                }
+                out.push(search);
             }
             ToolDefinition::Provider(ProviderTool::FileSearch { store_ids }) => {
                 out.push(json!({ "type": "file_search", "vector_store_ids": store_ids }));
@@ -1124,13 +1154,17 @@ fn parse_openai_usage(raw: &Value) -> Usage {
     }
 }
 
-fn map_openai_finish(status: &str, incomplete_reason: Option<&str>, has_tool_calls: bool) -> FinishReason {
-    if has_tool_calls {
-        return FinishReason::ToolCalls;
-    }
+fn map_openai_finish(
+    status: &str,
+    incomplete_reason: Option<&str>,
+    has_tool_calls: bool,
+    refused: bool,
+) -> FinishReason {
     match (status, incomplete_reason) {
         (_, Some("max_output_tokens")) => FinishReason::Length,
+        _ if has_tool_calls => FinishReason::ToolCalls,
         (_, Some("content_filter")) => FinishReason::ContentFilter,
+        ("completed", _) if refused => FinishReason::ContentFilter,
         ("completed", _) => FinishReason::Stop,
         ("cancelled", _) => FinishReason::Cancelled,
         ("failed", _) => FinishReason::Error,

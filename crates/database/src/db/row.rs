@@ -235,8 +235,10 @@ impl Row {
 
     fn resolve_index(&self, column: &ColumnIndex<'_>) -> Result<usize> {
         let index = match column {
-            ColumnIndex::Position(pos) => dispatch_row!(self.0, row => row.check_position(*pos)),
-            ColumnIndex::Name(name) => dispatch_row!(self.0, row => row.column_index(name)),
+            ColumnIndex::Position(index) if *index < self.len() => Ok(*index),
+            ColumnIndex::Position(index) => Err(DatabaseError::ColumnNotFound(index.to_string())),
+            ColumnIndex::Name(name) => dispatch_row!(self.0, row => row.column_index(name))
+                .ok_or_else(|| DatabaseError::ColumnNotFound(name.to_string())),
         };
         Ok(index?)
     }

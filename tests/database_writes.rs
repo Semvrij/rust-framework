@@ -175,6 +175,38 @@ async fn upserts_read_the_tables_alias(app: Application) -> laravel::Result<()> 
     .await
 }
 
+async fn update_expressions_read_the_previous_value(app: Application) -> laravel::Result<()> {
+    app.scope(async || {
+        db::default_connection()?
+            .schema()
+            .create("teams", |table| {
+                table.id();
+                table.string("plan");
+                table.string("previous_plan").nullable();
+            })
+            .await?;
+        let teams = db::table("teams");
+        teams.insert(values! { id: 1, plan: "free" }).await?;
+
+        teams
+            .update(values! { plan: "pro", previous_plan: col("plan") })
+            .await?;
+        assert_eq!(teams.value::<String>("previous_plan").await?, Some("free".into()));
+
+        teams
+            .upsert(
+                values! { id: 1, plan: "business" },
+                ["id"],
+                values! { plan: "business", previous_plan: col("teams.plan") },
+            )
+            .await?;
+        assert_eq!(teams.value::<String>("previous_plan").await?, Some("pro".into()));
+
+        Ok(())
+    })
+    .await
+}
+
 async fn upserts_fail_when_a_row_matches_another_unique_index(app: Application) -> laravel::Result<()> {
     app.scope(async || {
         let connection = db::default_connection()?;
@@ -515,6 +547,7 @@ async fn a_null_expression_at_a_json_path_keeps_the_document(app: Application) -
 on_each_database! {
     a_locked_aggregate_keeps_the_lock_on_derived_queries => "laravel_writes_locked_aggregate",
     upserts_read_the_tables_alias => "laravel_writes_upsert_alias",
+    update_expressions_read_the_previous_value => "laravel_writes_previous_value",
     upserts_fail_when_a_row_matches_another_unique_index => "laravel_writes_upsert_unique",
     upserts_replace_text_and_json_columns => "laravel_writes_upsert_replace",
     lock_only_leaves_the_rows_of_joined_tables_unlocked => "laravel_writes_lock_only",

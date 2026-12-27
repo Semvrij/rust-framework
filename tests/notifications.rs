@@ -89,7 +89,6 @@ impl Webhook {
     }
 }
 
-// Sends the webhook to everyone who has one, and email only to admins, which is decided at runtime...
 struct ServerDown {
     host: &'static str,
 }
@@ -163,7 +162,6 @@ impl InvoicePaid {
     }
 }
 
-// Lists both channels without overriding `channels`, so every user gets both...
 struct Deployed;
 
 impl Notification<User> for Deployed {

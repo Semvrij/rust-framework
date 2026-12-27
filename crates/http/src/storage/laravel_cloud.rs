@@ -2,7 +2,10 @@
 //! S3-compatible API. Requests are signed with AWS Signature Version 4 and sent with `reqwest`,
 //! so the driver needs neither the AWS SDK nor a Cargo feature.
 
-use super::bucket::{Bucket, Head, ListPage, Object, Range, backend, invalid_response, refused_delete};
+use super::bucket::{
+    Bucket, Head, ListPage, MAX_SERVER_SIDE_COPY_SIZE, Object, Range, backend, invalid_response, refused_delete,
+    should_stream_copy,
+};
 use super::{Metadata, error};
 use crate::config::filesystems::LaravelCloudDisk;
 use crate::{Error, Result};
@@ -177,9 +180,10 @@ impl LaravelCloud {
         if self.config.endpoint != source.config.endpoint {
             return Ok(false);
         }
-        if source.metadata(path).await?.size > 5 * 1024 * 1024 * 1024 {
+        if source.metadata(path).await?.size > MAX_SERVER_SIDE_COPY_SIZE {
             return Ok(false);
         }
+
         let mut headers = HeaderMap::new();
         let copy_source = format!("/{}/{}", encode(&source.config.bucket), encode_path(path));
         headers.insert(
@@ -192,7 +196,7 @@ impl LaravelCloud {
         };
         match result {
             Ok(()) => Ok(true),
-            Err(error) if matches!(service_code(&error), Some("AccessDenied" | "NotImplemented")) => Ok(false),
+            Err(error) if should_stream_copy(service_code(&error)) => Ok(false),
             Err(error) => Err(error),
         }
     }

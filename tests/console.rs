@@ -11,7 +11,7 @@ use laravel::testing::MakesConsoleRequests;
 use laravel::time::{Span, ToSpan};
 use tokio::sync::Notify;
 
-use crate::support::failure;
+use crate::support::{Lines, failure};
 
 struct Mailer {
     from: String,
@@ -1466,7 +1466,7 @@ impl WorkWebhooks {
 
 #[tokio::test]
 async fn long_running_commands_have_no_span_of_their_own() {
-    let (lines, _guard) = crate::logging::Lines::capture();
+    let (lines, _guard) = Lines::capture();
     let app = Application::configure()
         .replace_env(Env::default())
         .with_commands(|commands, _| {
@@ -1800,6 +1800,28 @@ async fn cancelled_prompts_exit_without_reporting_an_application_failure() {
     assert!(result.output().is_empty());
     assert!(result.error_output().is_empty());
     assert_eq!(reports.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn run_exports_dotenv_before_building_the_application() {
+    if std::env::var_os("LARAVEL_TEST_DOTENV").is_some() {
+        let _ = Application::configure()
+            .with_middleware(|_, _| assert_eq!(std::env::var("BILLING_REGION").as_deref(), Ok("eu")))
+            .with_services(|_| assert_eq!(std::env::var("BILLING_REGION").as_deref(), Ok("eu")))
+            .run();
+        return;
+    }
+
+    let dir = crate::support::TempDir::with_files("run-dotenv", &[(".env", "BILLING_REGION=eu\n")]);
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", std::thread::current().name().unwrap()])
+        .current_dir(&dir)
+        .env("LARAVEL_TEST_DOTENV", "1")
+        .env_remove("BILLING_REGION")
+        .output()
+        .unwrap();
+
+    assert!(output.status.success(), "{output:?}");
 }
 
 #[tokio::test]
