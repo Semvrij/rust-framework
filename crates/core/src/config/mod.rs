@@ -47,6 +47,8 @@ pub use self::section::{Section, config_of};
 use crate::context::Internals;
 
 pub use self::unknown_value::UnknownValue;
+#[doc(hidden)]
+pub use self::unknown_value::unknown_value;
 
 /// Marks a config file: a function whose return value replaces one of the framework's sections,
 /// such as [`Cache`](cache::Cache).

@@ -14,7 +14,7 @@ use super::events::{PasswordReset, PasswordResetLinkSent};
 use super::{Authenticatable, Provider, Registry};
 use crate::cache::{CacheManager, Repository};
 use crate::crypt::{Encrypter, hmac};
-use crate::error::{Error, Result};
+use crate::error::{Error, ErrorInternals as _, Result};
 use crate::hash::{self, Password};
 use crate::lang;
 use crate::mail::{self, Address, Mailable, Message};
@@ -33,8 +33,14 @@ const RESEND_WINDOW: Duration = Duration::from_secs(60);
 /// The number of random bytes in a token.
 const TOKEN_BYTES: usize = 32;
 
-/// The message a failed [`Passwords::reset`] gives the `email` field.
+/// The message for the `email` field when a reset link is invalid.
 const INVALID: &str = "This password reset token is invalid.";
+
+/// The validation error returned by [`Passwords::validate`] and [`Passwords::reset`] for an
+/// invalid or expired reset link.
+#[derive(Debug, thiserror::Error)]
+#[error("invalid password reset token")]
+pub struct InvalidResetToken;
 
 /// Password resets for users of type `U`. It sends reset links and resets passwords with the
 /// tokens in those links.
@@ -227,25 +233,24 @@ impl<U: Authenticatable> Passwords<U> {
         Ok(())
     }
 
-    /// Returns the user with `email`, if `token` is their current reset token and was
-    /// sent for `email`. Returns `None` when the provider doesn't find the user, or when the token
-    /// is wrong, used, replaced, older than 60 minutes, or was sent for another email.
+    /// Returns the user with `email` if `token` is their current reset token and was sent for `email`.
     ///
     /// `validate` doesn't use up the token. Use it when you want to decide what a failed reset
     /// does yourself, such as showing an expired-link page before the user types a new password.
     ///
     /// # Errors
     ///
-    /// Fails when the provider or the cache fails.
-    pub async fn validate(&self, email: &str, token: &str) -> Result<Option<U>> {
-        let Some(user) = self.provider.find_by_email(email).await? else {
-            return Ok(None);
-        };
-        let Some(entry) = self.cache.get::<Entry>(&self.key(&user)?).await? else {
-            return Ok(None);
-        };
+    /// Returns [`InvalidResetToken`] with a validation error on `email` when the provider doesn't
+    /// find the user or the token is wrong, used, replaced, expired, or for another email.
+    /// Also fails when the provider or the cache fails.
+    pub async fn validate(&self, email: &str, token: &str) -> Result<U> {
+        let user = self.provider.find_by_email(email).await?.ok_or_else(invalid)?;
+        let entry = self.cache.get::<Entry>(&self.key(&user)?).await?.ok_or_else(invalid)?;
+        if !super::signed(&self.encrypter, &signed_value(token, email), &entry.hash) {
+            return Err(invalid());
+        }
 
-        Ok(super::signed(&self.encrypter, &signed_value(token, email), &entry.hash).then_some(user))
+        Ok(user)
     }
 
     /// Resets the password of the user with `email`, if `token` is their current reset
@@ -271,9 +276,7 @@ impl<U: Authenticatable> Passwords<U> {
     /// fails. The token is deleted before the provider stores the hash, so if storing fails, the
     /// user needs a new link.
     pub async fn reset(&self, email: &str, token: &str, password: &Password) -> Result<U> {
-        let Some(user) = self.validate(email, token).await? else {
-            return Err(invalid());
-        };
+        let user = self.validate(email, token).await?;
         let hash = hash::make(password).await?;
 
         // Of the requests that checked the token, only the one that deletes it goes on...
@@ -347,5 +350,8 @@ fn now() -> u128 {
 }
 
 fn invalid() -> Error {
-    InvalidInput::new().with("email", lang::get!(INVALID)).into()
+    Error::wrap(
+        InvalidResetToken,
+        InvalidInput::new().with("email", lang::get!(INVALID)),
+    )
 }

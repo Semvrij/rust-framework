@@ -27,18 +27,19 @@ pub enum Verbosity {
     Debug,
 }
 
-impl Verbosity {
-    pub(super) fn from_matches(matches: &clap::ArgMatches) -> Self {
-        if matches.get_flag("quiet") {
-            Self::Quiet
+impl super::Console {
+    pub(super) fn apply_verbosity(&mut self, matches: &clap::ArgMatches) {
+        let verbosity = if matches.get_flag("quiet") {
+            Verbosity::Quiet
         } else {
             match verbose_count(matches) {
-                0 => Self::Normal,
-                1 => Self::Verbose,
-                2 => Self::VeryVerbose,
-                _ => Self::Debug,
+                0 => return,
+                1 => Verbosity::Verbose,
+                2 => Verbosity::VeryVerbose,
+                _ => Verbosity::Debug,
             }
-        }
+        };
+        self.set_verbosity(verbosity);
     }
 }
 

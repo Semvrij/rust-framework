@@ -65,9 +65,7 @@ async fn issue_token(
     two_factor: TwoFactor<User>,
     Valid(form): Valid<ApiLogin>,
 ) -> laravel::Result<Json<Value>> {
-    let Some(user) = auth.validate(&form.email, &form.password).await? else {
-        laravel::validation::invalid!(email => "These credentials do not match our records.");
-    };
+    let user = auth.validate(&form.email, &form.password).await?;
 
     if user.has_two_factor() {
         let Some(code) = &form.code else {
@@ -177,7 +175,7 @@ fn app() -> Application {
                 route.post("/logout", |auth: Auth<User>| async move { auth.logout().await });
                 route.post("/validate", |auth: Auth<User>, form: Valid<Login>| async move {
                     let user = auth.validate(&form.email, &form.password).await?;
-                    Ok::<_, laravel::Error>(Json(user.map(|user| user.id)))
+                    Ok::<_, laravel::Error>(Json(user.id))
                 });
                 route.post("/login-without-password", login_without_password);
                 route.post("/social/callback", |auth: Auth<User>| async move {

@@ -84,6 +84,7 @@ laravel::cache::tables!();
 | `laravel::auth::tokens_table!()` | The [personal access tokens](api-authentication.md#the-tokens-table) table |
 | `laravel::cache::tables!()` | The [cache store's](cache.md#the-database-store) `cache` and `cache_locks` tables |
 | `laravel::feature::table!()` | The [feature flag store's](feature-flags.md#the-features-table) `features` table |
+| `laravel::oauth::tables!()` | The [OAuth server's](oauth.md#the-oauth-tables) `oauth_clients`, `oauth_grants`, and `oauth_tokens` tables |
 | `laravel::queue::tables!()` | The [queue's](queues.md#the-jobs-table) `jobs`, `failed_jobs`, `job_batches`, and `job_batch_jobs` tables |
 | `laravel::session::table!()` | The [session driver's](session.md#the-database-session-table) `sessions` table |
 | `laravel::workflow::tables!()` | The [workflow store's](workflows.md#the-workflow-tables) five `workflow_*` tables |

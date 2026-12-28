@@ -20,12 +20,12 @@ use super::events::{
 };
 use super::{Ability, Authenticatable, ErasedGuard, Provider, Registry, ResolveProvider, SESSION_KEY, Scopes};
 #[cfg(feature = "database")]
-use super::{PersonalAccessToken, tokens};
+use super::{PersonalAccessToken, bearer};
 use crate::container::Services;
 use crate::context::Internals;
 use crate::cookie::{Cookie, EncryptCookies, QueuedCookies, Removal};
 use crate::crypt::{Encrypter, hmac};
-use crate::error::{Error, Result};
+use crate::error::{Error, ErrorInternals as _, Result};
 use crate::event::emit;
 use crate::hash::{self, MAX_PASSWORD_BYTES, Password, PasswordHash};
 use crate::http::Request;
@@ -41,8 +41,14 @@ use crate::validation::InvalidInput;
 const TOKEN_LENGTH: usize = 60;
 const LOGIN_LIMIT: Limit = Limit::per_minute(5);
 
-/// The message a failed [`Auth::attempt`] gives the user type's login field.
+/// The message for the user type's login field when credentials don't match.
 const FAILED: &str = "These credentials do not match our records.";
+
+/// The validation error returned by [`Auth::validate`] and [`Auth::attempt`] when the login
+/// or password is wrong.
+#[derive(Debug, thiserror::Error)]
+#[error("invalid credentials")]
+pub struct InvalidCredentials;
 
 /// The session guard's remember cookie.
 pub(super) const COOKIE: &str = "remember_web";
@@ -75,6 +81,21 @@ impl<U: Authenticatable> ErasedGuard for Definition<U> {
 
     fn scopes<'a>(&'a self, request: &'a Request) -> BoxFuture<'a, Result<Option<Scopes>>> {
         Box::pin(async move { Auth::<U>::of(request.parts()).await?.scopes().await })
+    }
+
+    #[cfg(feature = "database")]
+    fn issued_token<'a>(
+        &'a self,
+        parts: &'a Parts,
+    ) -> BoxFuture<'a, Result<Option<Arc<dyn std::any::Any + Send + Sync>>>> {
+        Box::pin(async move {
+            let auth = Auth::<U>::of(parts).await?;
+            auth.user().await?;
+            Ok(match &auth.current().user {
+                Loaded::Limited(_, _, token) => token.clone(),
+                _ => None,
+            })
+        })
     }
 
     fn user_type(&self) -> &'static str {
@@ -261,7 +282,7 @@ pub(crate) fn user_token_can<U: Authenticatable>(user: &U, scope: &str) -> bool 
     match loaded {
         #[cfg(feature = "database")]
         Loaded::Token(loaded_user, token) if loaded_user.auth_id() == user.auth_id() => token.scopes.allows(scope),
-        Loaded::Limited(loaded_user, scopes) if loaded_user.auth_id() == user.auth_id() => scopes.allows(scope),
+        Loaded::Limited(loaded_user, scopes, _) if loaded_user.auth_id() == user.auth_id() => scopes.allows(scope),
         _ => true,
     }
 }
@@ -318,7 +339,7 @@ enum Guard<U: Authenticatable> {
     /// A route with a session and a session guard for `U`.
     Session(Stateful<U>),
     #[cfg(feature = "database")]
-    Bearer(LazyProvider<U>, Option<tokens::Bearer>),
+    Bearer(LazyProvider<U>, Option<bearer::Presented>),
     /// A route with a request guard or `acting_as`, plus the session guard's provider when `U` is
     /// the session guard's user type.
     Request(Option<LazyProvider<U>>),
@@ -368,7 +389,9 @@ enum Loaded<U> {
     User(Arc<U>),
     #[cfg(feature = "database")]
     Token(Arc<U>, Arc<PersonalAccessToken>),
-    Limited(Arc<U>, Arc<Scopes>),
+    /// A user whose scopes something other than a personal access token limits, with the token when
+    /// a [`BearerTokens`](super::BearerTokens) issuer accepted one.
+    Limited(Arc<U>, Arc<Scopes>, Option<Arc<dyn std::any::Any + Send + Sync>>),
 }
 
 /// Whether a login and password are valid. An invalid check holds the user that the login belongs
@@ -528,10 +551,10 @@ impl<U: Authenticatable> Auth<U> {
             (definition, _) if preset.is_some() => Guard::Request(definition.map(lazy_provider)),
             (None, _) => return Err(super::no_session_guard::<U>()),
             #[cfg(feature = "database")]
-            (Some(definition), None) if registry.accepts_tokens(extensions) => {
-                let bearer = crate::http::request::bearer_token(&parts.headers).and_then(tokens::Bearer::parse);
-                Guard::Bearer(lazy_provider(definition), bearer)
-            }
+            (Some(definition), None) if let Some(resource) = registry.token_resource(parts) => Guard::Bearer(
+                lazy_provider(definition),
+                crate::http::request::bearer_token(&parts.headers).map(|token| registry.presented(token, resource)),
+            ),
             (Some(definition), None) if extensions.get::<super::middleware::StatefulGuest>().is_some() => {
                 Guard::Request(Some(lazy_provider(definition)))
             }
@@ -540,7 +563,7 @@ impl<U: Authenticatable> Auth<U> {
 
         let user = match preset {
             Some(user) if let Some(scopes) = extensions.get::<Scopes>() => {
-                Loaded::Limited(Arc::new(user), Arc::new(scopes.clone()))
+                Loaded::Limited(Arc::new(user), Arc::new(scopes.clone()), None)
             }
             Some(user) => Loaded::User(Arc::new(user)),
             None if guest => Loaded::Guest,
@@ -570,7 +593,7 @@ impl<U: Authenticatable> Auth<U> {
         match loaded {
             Loaded::NotYet => {}
             Loaded::Guest => return Ok(None),
-            Loaded::User(user) | Loaded::Limited(user, _) => return Ok(Some(U::clone(&user))),
+            Loaded::User(user) | Loaded::Limited(user, ..) => return Ok(Some(U::clone(&user))),
             #[cfg(feature = "database")]
             Loaded::Token(user, _) => return Ok(Some(U::clone(&user))),
         }
@@ -613,7 +636,7 @@ impl<U: Authenticatable> Auth<U> {
         Ok(match &self.current().user {
             #[cfg(feature = "database")]
             Loaded::Token(_, token) => Some(token.scopes.clone()),
-            Loaded::Limited(_, scopes) => Some((**scopes).clone()),
+            Loaded::Limited(_, scopes, _) => Some((**scopes).clone()),
             Loaded::User(_) => Some(Scopes::All),
             Loaded::Guest | Loaded::NotYet => None,
         })
@@ -677,7 +700,7 @@ impl<U: Authenticatable> Auth<U> {
         ability.check(self.user().await?.as_ref(), args).await?.authorize()
     }
 
-    /// Returns the user whose login and password match, or `None` if the credentials are invalid.
+    /// Returns the user whose login and password match.
     ///
     /// `validate` doesn't log the user in or start a two-factor challenge. To require a code
     /// for enrolled users, use [`attempt`](Self::attempt) or call [`with_two_factor`](PendingLogin::with_two_factor)
@@ -689,19 +712,20 @@ impl<U: Authenticatable> Auth<U> {
     ///
     /// # Errors
     ///
-    /// Fails when the login limit is reached, the cache or provider fails, or the new hash
+    /// Returns [`InvalidCredentials`] with a validation error on the user type's
+    /// [`LOGIN_FIELD`](Authenticatable::LOGIN_FIELD) when the credentials don't match.
+    /// Also fails when the login limit is reached, the cache or provider fails, or the new hash
     /// can't be created or stored. Fails with a `500` when no session guard is registered for `U`.
-    pub async fn validate(&self, login: &str, password: &Password) -> Result<Option<U>> {
+    pub async fn validate(&self, login: &str, password: &Password) -> Result<U> {
         let provider = self.provider().await?;
         let key = self.limit_login(login, LOGIN_LIMIT).await?;
+        let Checked::Valid(user) = Self::check_credentials(&*provider, login, password).await? else {
+            return Err(Self::invalid_credentials());
+        };
 
-        Ok(match Self::check_credentials(&*provider, login, password).await? {
-            Checked::Valid(user) => {
-                rate_limit::clear(&key).await?;
-                Some(user)
-            }
-            Checked::Invalid(_) => None,
-        })
+        rate_limit::clear(&key).await?;
+
+        Ok(user)
     }
 
     /// Logs the given user in without checking a password or asking for a second factor.
@@ -930,7 +954,7 @@ impl<U: Authenticatable> Auth<U> {
         let loaded = match &self.current().user {
             #[cfg(feature = "database")]
             Loaded::Token(_, token) => Loaded::Token(updated, Arc::clone(token)),
-            Loaded::Limited(_, scopes) => Loaded::Limited(updated, Arc::clone(scopes)),
+            Loaded::Limited(_, scopes, token) => Loaded::Limited(updated, Arc::clone(scopes), token.clone()),
             _ => Loaded::User(updated),
         };
         self.set_user(loaded);
@@ -1009,7 +1033,9 @@ impl<U: Authenticatable> Auth<U> {
             user => return Ok(Checked::Invalid(user)),
         };
 
-        if user.auth_password().is_some_and(hash::needs_rehash) && password.as_str().len() <= MAX_PASSWORD_BYTES {
+        if user.auth_password().is_some_and(hash::needs_rehash)
+            && (!hash::enforce_max_password_bytes() || password.as_str().len() <= MAX_PASSWORD_BYTES)
+        {
             let rehashed = hash::make(password).await?;
             provider.update_password(&user, &rehashed).await?;
 
@@ -1022,6 +1048,13 @@ impl<U: Authenticatable> Auth<U> {
         emit(CredentialsValidated { user: user.clone() }).await;
 
         Ok(Checked::Valid(user))
+    }
+
+    fn invalid_credentials() -> Error {
+        Error::wrap(
+            InvalidCredentials,
+            InvalidInput::new().with(U::LOGIN_FIELD, lang::get!(FAILED)),
+        )
     }
 
     fn clear_session(&self, state: &Stateful<U>) -> Result<()> {
@@ -1051,12 +1084,18 @@ impl<U: Authenticatable> Auth<U> {
             #[cfg(feature = "database")]
             Guard::Bearer(_, None) => return Ok(None),
             #[cfg(feature = "database")]
-            Guard::Bearer(provider, Some(bearer)) => {
+            Guard::Bearer(provider, Some(presented)) => {
                 let provider = provider.resolve().await?;
-                let Some((user, token)) = tokens::authenticate(&*provider, bearer).await? else {
+                let Some((user, accepted)) = presented.authenticate(&*provider).await? else {
                     return Ok(None);
                 };
-                self.set_user(Loaded::Token(Arc::new(user.clone()), Arc::new(token)));
+                let loaded = Arc::new(user.clone());
+                self.set_user(match accepted {
+                    bearer::Accepted::Personal(token) => Loaded::Token(loaded, Arc::new(token)),
+                    bearer::Accepted::Issued(issued) => {
+                        Loaded::Limited(loaded, Arc::new(issued.scopes), Some(issued.token))
+                    }
+                });
                 emit(UserAuthenticated { user: user.clone() }).await;
                 return Ok(Some(user));
             }
@@ -1390,7 +1429,7 @@ impl<U: Authenticatable> PendingAttempt<'_, U> {
                 })
                 .await;
 
-                return Err(InvalidInput::new().with(U::LOGIN_FIELD, lang::get!(FAILED)).into());
+                return Err(Auth::<U>::invalid_credentials());
             }
         };
 

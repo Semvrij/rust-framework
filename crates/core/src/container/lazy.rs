@@ -121,6 +121,11 @@ impl<D: Clone + Send + 'static, T: Clone + Send + Sync + 'static> LazyDriver<D, 
         }
     }
 
+    /// The driver, if it has already been created.
+    pub fn built(&self) -> Option<T> {
+        self.driver.get()
+    }
+
     /// The driver, which the first call creates and later calls share.
     ///
     /// # Errors

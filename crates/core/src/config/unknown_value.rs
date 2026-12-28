@@ -23,3 +23,9 @@ impl UnknownValue {
         }
     }
 }
+
+/// An [`UnknownValue`] for the configuration sections of the framework's other crates.
+#[must_use]
+pub fn unknown_value(value: &str, expected: &'static str) -> UnknownValue {
+    UnknownValue::new(value, expected)
+}

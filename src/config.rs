@@ -52,6 +52,12 @@ pub use laravel_core::config::{
     features, filesystems, hashing, logging, mail, queue, redis, reverb, section, server, session, slack, sms, social,
     workflow,
 };
+#[cfg(feature = "mcp")]
+#[doc(inline)]
+pub use laravel_mcp::mcp::config as mcp;
+#[cfg(feature = "oauth")]
+#[doc(inline)]
+pub use laravel_oauth::oauth::config as oauth;
 #[cfg(feature = "search")]
 #[doc(inline)]
 pub use laravel_search::search::config as search;

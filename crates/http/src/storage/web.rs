@@ -8,6 +8,7 @@ use futures_util::{StreamExt, stream};
 use http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 
 use super::disk::{Backend, Store, normalize};
+use super::driver::{ByteRange, ParsedRange, TemporaryUrlOptions};
 use super::{ByteStream, Disk, error};
 use crate::config::filesystems::{DiskConfig, Filesystems, LocalDisk};
 use crate::context::{Context, Internals};
@@ -27,6 +28,18 @@ pub struct SignedRequest {
     pub method: Method,
     /// The headers to send, which the signature covers.
     pub headers: HeaderMap,
+}
+
+impl SignedRequest {
+    /// Creates a signed request with its target URL, HTTP method, and required headers.
+    #[must_use]
+    pub fn new(url: impl Into<String>, method: Method, headers: HeaderMap) -> Self {
+        Self {
+            url: url.into(),
+            method,
+            headers,
+        }
+    }
 }
 
 /// A response that sends a file from a disk, which [`Disk::download`] and [`Disk::response`] return.
@@ -130,10 +143,9 @@ impl FileResponse {
             )
         } else {
             let (file, positioned) = match &*self.disk.0 {
-                Backend::Store(store) => (store.read_range(&self.path, range).await, true),
-                Backend::ReadThrough { .. } => (self.disk.read_stream(&self.path).await, false),
+                Backend::Store(store) => store.read_range(&self.path, range).await.map_err(map_not_found)?,
+                Backend::ReadThrough { .. } => (self.disk.read_stream(&self.path).await.map_err(map_not_found)?, false),
             };
-            let file = file.map_err(map_not_found)?;
             (file.metadata, Some(file.stream), positioned)
         };
         let size = metadata.size;
@@ -218,6 +230,12 @@ impl Disk {
         crate::error::returned_here(async move {
             let path = normalize(path, false)?;
             let store = self.read_store(&path).await?;
+            if let Store::Custom(custom) = store {
+                return custom
+                    .url(&path)
+                    .await?
+                    .ok_or_else(|| error::unsupported("this disk has no public URL"));
+            }
             if let Some(name) = store.fake_without_mount() {
                 return Ok(crate::url::to(&format!("{}/{}", encode_segment(name), encode(&path))));
             }
@@ -424,6 +442,28 @@ async fn signed_request(
         #[cfg(feature = "s3")]
         Store::S3(s3) => return s3.presign(path, expires, operation).await,
         Store::LaravelCloud(cloud) => return cloud.presign(path, expires, operation),
+        Store::Custom(custom) => {
+            return match operation {
+                Operation::Download {
+                    disposition,
+                    content_type,
+                } => {
+                    let options = TemporaryUrlOptions {
+                        content_disposition: disposition,
+                        content_type,
+                    };
+                    let url = custom
+                        .temporary_url(path, expires, options)
+                        .await?
+                        .ok_or_else(|| error::unsupported("this disk doesn't support temporary URLs"))?;
+                    Ok(SignedRequest::new(url, Method::GET, HeaderMap::new()))
+                }
+                Operation::Upload(content_type) => custom
+                    .temporary_upload_url(path, expires, content_type)
+                    .await?
+                    .ok_or_else(|| error::unsupported("this disk doesn't support temporary upload URLs")),
+            };
+        }
         Store::Local(_) => {}
     }
     let expires = expires.duration_since(UNIX_EPOCH)?.as_secs().to_string();
@@ -638,36 +678,14 @@ fn upload_error(error: crate::Error) -> crate::Error {
 }
 
 pub(super) fn byte_range(range: Option<&str>, size: u64) -> Result<Option<(u64, u64)>, ()> {
-    let Some(value) = range.and_then(|value| value.strip_prefix("bytes=")) else {
-        return Ok(None);
-    };
-    if value.contains(',') {
-        return Ok(None);
+    match ByteRange::parse(range) {
+        ParsedRange::None => Ok(None),
+        ParsedRange::Invalid => Err(()),
+        ParsedRange::Range(range) => match range.resolve(size) {
+            Some(bounds) => Ok(Some((bounds.start, bounds.end - bounds.start))),
+            None => Err(()),
+        },
     }
-    let Some((start, end)) = value.split_once('-') else {
-        return Ok(None);
-    };
-    if size == 0 {
-        return Err(());
-    }
-    if start.is_empty() {
-        let length: u64 = end.parse().map_err(|_| ())?;
-        if length == 0 {
-            return Err(());
-        }
-        let length = length.min(size);
-        return Ok(Some((size - length, length)));
-    }
-    let start: u64 = start.parse().map_err(|_| ())?;
-    let end = if end.is_empty() {
-        size - 1
-    } else {
-        end.parse::<u64>().map_err(|_| ())?.min(size - 1)
-    };
-    if start >= size || start > end {
-        return Err(());
-    }
-    Ok(Some((start, end - start + 1)))
 }
 
 fn slice(stream: ByteStream, skip: u64, remaining: u64) -> ByteStream {

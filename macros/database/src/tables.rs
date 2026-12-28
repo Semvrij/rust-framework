@@ -100,6 +100,62 @@ pub(crate) fn tokens() -> TokenStream {
     })
 }
 
+/// The clients, grants, and tokens of the OAuth server.
+pub(crate) fn oauth() -> TokenStream {
+    // MySQL ignores case by default, so `https://host/a` and `https://host/A` would be one client...
+    migration(quote! {
+        tx.schema()
+            .create("oauth_clients", |table| {
+                table.charset("utf8mb4");
+                table.collation("utf8mb4_bin");
+                table.string("id").primary();
+                table.string("name");
+                table.string("registration").length(32).index();
+                table.string("secret").length(64).nullable();
+                table.text("redirect_uris");
+                table.long_text("metadata");
+                table.timestamp("revoked_at").nullable();
+                table.timestamp("created_at");
+                table.timestamp("updated_at");
+            })
+            .await?;
+
+        tx.schema()
+            .create("oauth_grants", |table| {
+                table.charset("utf8mb4");
+                table.collation("utf8mb4_bin");
+                table.string("id").length(26).primary();
+                table.string("user_id").nullable();
+                table.string("client_id").index();
+                table.string("resource");
+                table.text("scopes");
+                table.timestamp("last_used_at").nullable();
+                table.timestamp("created_at");
+                table.timestamp("updated_at");
+
+                table.unique(["user_id", "client_id", "resource"]);
+            })
+            .await?;
+
+        tx.schema()
+            .create("oauth_tokens", |table| {
+                table.charset("utf8mb4");
+                table.collation("utf8mb4_bin");
+                table.id();
+                table.string("grant_id").length(26).index();
+                table.string("kind").length(16);
+                table.string("hash").length(64).unique();
+                table.string("family").length(26).index();
+                table.text("scopes");
+                table.text("data").nullable();
+                table.timestamp("expires_at").index();
+                table.timestamp("used_at").nullable();
+                table.timestamp("created_at");
+            })
+            .await
+    })
+}
+
 /// The table of the `database` session driver.
 pub(crate) fn session() -> TokenStream {
     migration(quote! {

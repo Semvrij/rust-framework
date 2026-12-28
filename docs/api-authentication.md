@@ -24,6 +24,8 @@ Laravel provides built-in personal access tokens and cookie-based session authen
 
 Inspired by GitHub's personal access tokens, Laravel lets each user generate multiple API tokens for their account from an account settings screen without the complexity of OAuth. You may grant each token specific scopes that restrict what it can do, and revoke individual tokens at any time. Tokens are stored hashed in a single database table and authenticate incoming requests through the `Authorization: Bearer` header.
 
+If other people's apps should ask your users for access, use Laravel's [OAuth server](oauth.md). Its tokens work on the same routes.
+
 > [!NOTE]
 > You are not required to use Laravel's built-in personal access tokens. If you prefer your own API token format, key header, or signed credential scheme, you may register a custom [request guard](authentication.md#request-guards) to authenticate incoming API requests however your application requires.
 
@@ -327,7 +329,6 @@ Because `validate` only checks the email address and password, include an option
 use laravel::auth::{Auth, PersonalAccessToken, TwoFactor};
 use laravel::hash::Password;
 use laravel::prelude::*;
-use laravel::validation::invalid;
 use serde_json::{Value, json};
 
 #[laravel::input]
@@ -348,9 +349,7 @@ pub async fn store(
     two_factor: TwoFactor<User>,
     form: Valid<Login>,
 ) -> laravel::Result<Json<Value>> {
-    let Some(user) = auth.validate(&form.email, &form.password).await? else {
-        invalid!(email => "These credentials do not match our records.");
-    };
+    let user = auth.validate(&form.email, &form.password).await?;
 
     if user.has_two_factor() {
         let Some(code) = &form.code else {

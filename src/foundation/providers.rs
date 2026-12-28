@@ -5,18 +5,6 @@ use serde_json::{Map, Value};
 use super::ServiceProvider;
 use crate::container::Registrar;
 use crate::http::client::Client;
-use crate::storage::StorageManager;
-
-pub(crate) struct StorageServiceProvider;
-
-impl ServiceProvider for StorageServiceProvider {
-    fn register(&self, app: &mut Registrar) {
-        app.instance(StorageManager::new(
-            &app.config().filesystems,
-            &app.config().app.base_path,
-        ));
-    }
-}
 
 pub(crate) struct ClientServiceProvider;
 

@@ -69,6 +69,7 @@ pub struct Registrar {
     pub(crate) sessions: Drivers,
     pub(crate) features: crate::feature::Drivers,
     pub(crate) cache: crate::cache::Drivers,
+    pub(crate) storage: crate::storage::Drivers,
     pub(crate) mail: crate::mail::Drivers,
     pub(crate) queue: crate::queue::Drivers,
     pub(crate) workflow: crate::workflow::Drivers,
@@ -77,6 +78,8 @@ pub struct Registrar {
     pub(crate) search: crate::search::Drivers,
     #[cfg(feature = "ai")]
     pub(crate) ai: crate::ai::Drivers,
+    #[cfg(feature = "oauth")]
+    pub(crate) oauth: Option<crate::oauth::OAuthConfig>,
     pub(crate) routing: Routing,
     pub(crate) middleware: MiddlewareConfig,
     #[cfg(feature = "reverb")]
@@ -112,6 +115,7 @@ impl Registrar {
             sessions: Drivers::default(),
             features: crate::feature::Drivers::default(),
             cache: crate::cache::Drivers::default(),
+            storage: crate::storage::Drivers::default(),
             mail: crate::mail::Drivers::default(),
             queue: crate::queue::Drivers::default(),
             workflow: crate::workflow::Drivers::default(),
@@ -120,6 +124,8 @@ impl Registrar {
             search: crate::search::Drivers::default(),
             #[cfg(feature = "ai")]
             ai: crate::ai::Drivers::default(),
+            #[cfg(feature = "oauth")]
+            oauth: None,
             routing: Routing::default(),
             middleware: MiddlewareConfig::default(),
             #[cfg(feature = "reverb")]
@@ -249,6 +255,37 @@ impl Registrar {
         &mut self.cache
     }
 
+    /// Returns the storage drivers, to register a named disk driver. The driver's factory creates
+    /// each disk that uses the driver when the disk is first used.
+    ///
+    /// ```
+    /// use laravel::container::Registrar;
+    /// use laravel::foundation::ServiceProvider;
+    /// # use laravel::storage::{ByteStream, Driver, EntryKind, EntryStream, Metadata, NotFound, ReadFile};
+    /// # struct GcsDriver;
+    /// # impl Driver for GcsDriver {
+    /// #     async fn read(&self, path: &str) -> laravel::Result<ReadFile> { Err(NotFound::new(path).into()) }
+    /// #     async fn write(&self, _: &str, _: ByteStream) -> laravel::Result<()> { Ok(()) }
+    /// #     async fn metadata(&self, path: &str) -> laravel::Result<Metadata> { Err(NotFound::new(path).into()) }
+    /// #     async fn delete(&self, _: &str) -> laravel::Result<()> { Ok(()) }
+    /// #     async fn list(&self, _: &str, _: EntryKind, _: bool) -> laravel::Result<EntryStream> {
+    /// #         Ok(Box::pin(laravel::stream::empty()))
+    /// #     }
+    /// #     async fn delete_directory(&self, _: &str) -> laravel::Result<()> { Ok(()) }
+    /// # }
+    ///
+    /// struct GcsServiceProvider;
+    ///
+    /// impl ServiceProvider for GcsServiceProvider {
+    ///     fn register(&self, app: &mut Registrar) {
+    ///         app.storage().extend("gcs", async |_app, _definition| Ok(GcsDriver));
+    ///     }
+    /// }
+    /// ```
+    pub const fn storage(&mut self) -> &mut crate::storage::Drivers {
+        &mut self.storage
+    }
+
     /// Returns the search engine drivers, to register a named engine. `SEARCH_ENGINE` set to the
     /// driver's name chooses it, and its factory creates the engine on the first search or sync.
     ///
@@ -282,6 +319,27 @@ impl Registrar {
     #[cfg(feature = "ai")]
     pub const fn ai(&mut self) -> &mut crate::ai::Drivers {
         &mut self.ai
+    }
+
+    /// Turns on the OAuth server and returns its settings, to offer scopes and choose the page where
+    /// users approve apps. See [`OAuthConfig`](crate::oauth::OAuthConfig).
+    ///
+    /// ```
+    /// use laravel::{container::Registrar, foundation::ServiceProvider};
+    ///
+    /// struct Orders;
+    ///
+    /// impl ServiceProvider for Orders {
+    ///     fn register(&self, app: &mut Registrar) {
+    ///         app.oauth()
+    ///             .scope("orders:read", "View your orders")
+    ///             .scope("orders:create", "Place orders for you");
+    ///     }
+    /// }
+    /// ```
+    #[cfg(feature = "oauth")]
+    pub fn oauth(&mut self) -> &mut crate::oauth::OAuthConfig {
+        self.oauth.get_or_insert_default()
     }
 
     /// Returns the workflow store drivers, to register a named store that keeps workflow runs. The

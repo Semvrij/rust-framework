@@ -23,7 +23,7 @@ use super::telemetry::{
     SMS_TARGET, TICK_TARGET, UNTRACED_TARGET, WORKFLOW_TARGET,
 };
 use crate::config::app::Environment;
-use crate::config::logging::{Destination, LogChannel, LogFormat, Logging};
+use crate::config::logging::{Destination, LogChannel, LogFormat, LogLevel, Logging};
 use crate::context::{Context, Internals, RequestState};
 
 pub(super) type BoxedLayer = Box<dyn Layer<Registry> + Send + Sync>;
@@ -291,6 +291,15 @@ fn use_ansi(is_terminal: bool) -> bool {
     std::env::var_os("FORCE_COLOR").map_or(is_terminal, |value| value != "0")
 }
 
+pub(super) fn env_filter(level: &LogLevel) -> EnvFilter {
+    // The MCP SDK logs the start and end of every request at INFO...
+    if level.as_str().eq_ignore_ascii_case("info") {
+        EnvFilter::new("info,rmcp=warn")
+    } else {
+        EnvFilter::new(level.as_str())
+    }
+}
+
 fn channel_layer(
     channel: &LogChannel,
     config: &Logging,
@@ -303,7 +312,7 @@ fn channel_layer(
     // channels exclude the framework's `request` span just like operation spans; when no...
     // OpenTelemetry or custom layer is active, requests pay zero span overhead...
     let level = channel.level.as_ref().unwrap_or(&config.level);
-    let filter = EnvFilter::new(level.as_str())
+    let filter = env_filter(level)
         // Work spans are INFO, and the exclusion filter never raises a level: with these hints, `tracing` turns...
         // off every callsite above the channels' levels for good, instead of asking the filters on each call...
         .or(

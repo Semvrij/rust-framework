@@ -1206,7 +1206,8 @@ impl<'a> de::Deserializer<'a> for Input<'a, '_> {
         }
         if name == crate::hash::PASSWORD_NEWTYPE {
             self.record_password();
-            if let Slot::Value(value) = self.slot
+            if crate::hash::enforce_max_password_bytes()
+                && let Slot::Value(value) = self.slot
                 && let Some(text) = value.as_str()
                 && text.len() > crate::hash::MAX_PASSWORD_BYTES
             {

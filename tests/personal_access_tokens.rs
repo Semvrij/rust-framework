@@ -15,7 +15,7 @@ use laravel::str::random;
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
 use laravel::time::{Timestamp, ToSpan};
-use laravel::validation::{Valid, Validate, ValidatesRequest, invalid};
+use laravel::validation::{Valid, Validate, ValidatesRequest};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -70,10 +70,7 @@ impl ValidatesRequest for Credentials {
 }
 
 async fn issue(auth: Auth<User>, Valid(form): Valid<Credentials>) -> laravel::Result<Json<Value>> {
-    let Some(user) = auth.validate(&form.email, &form.password).await? else {
-        invalid!(email => "These credentials do not match our records.");
-    };
-
+    let user = auth.validate(&form.email, &form.password).await?;
     let token = PersonalAccessToken::create(&user, "iPhone").await?;
 
     Ok(Json(json!({ "token": token.plain_text() })))

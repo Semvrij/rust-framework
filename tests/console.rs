@@ -468,9 +468,16 @@ async fn listings_sort_commands_under_their_first_namespace_and_hide_private_com
         "mail:send",
         "make",
         "make:migration",
+        "mcp",
+        "mcp:inspector",
+        "mcp:list",
+        "mcp:start",
         "migrate",
         "migrate:fresh",
         "migrate:status",
+        "oauth",
+        "oauth:client",
+        "oauth:prune",
         "queue",
         "queue:clear",
         "queue:continue",
@@ -532,8 +539,10 @@ async fn listings_sort_commands_under_their_first_namespace_and_hide_private_com
             ]
             .contains(name)
     });
+    expected.retain(|name| cfg!(feature = "oauth") || !name.starts_with("oauth"));
     expected.retain(|name| cfg!(feature = "search") || !name.starts_with("search"));
     expected.retain(|name| cfg!(feature = "reverb") || !name.starts_with("reverb"));
+    expected.retain(|name| cfg!(feature = "mcp") || !name.starts_with("mcp"));
 
     for invocation in ["list", "help", "--help", "-h"] {
         let result = app.command(invocation).await;

@@ -67,10 +67,12 @@
     - [Email Verification](verification.md)
     - [Encryption](encryption.md)
     - [Hashing](hashing.md)
+    - [OAuth Server](oauth.md)
     - [Resetting Passwords](passwords.md)
     - [Social Login](social-login.md)
 - ## AI
     - [AI SDK](ai.md)
+    - [MCP](mcp.md)
 - ## Communication
     - [Mail](mail.md)
     - [Notifications](notifications.md)

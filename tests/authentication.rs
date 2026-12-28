@@ -171,20 +171,20 @@ async fn send_reset_link_while_mail_is_down(
 
 /// Shows the token and the email from a reset link, as a reset form would fill them in.
 #[auth::page(reset_password)]
-async fn show_reset_password(Params(token): Params<String>, request: Request) -> String {
+async fn show_reset_password(
+    passwords: Passwords<User>,
+    Params(token): Params<String>,
+    request: Request,
+) -> laravel::Result<String> {
     #[laravel::query]
     struct Email {
         #[default]
         email: String,
     }
-    format!(
-        "{token} {}",
-        request
-            .query::<Email>()
-            .await
-            .map(|query| query.email)
-            .unwrap_or_default()
-    )
+    let email = request.query::<Email>().await?.email;
+    passwords.validate(&email, &token).await?;
+
+    Ok(format!("{token} {email}"))
 }
 
 async fn reset_password(passwords: Passwords<User>, Valid(form): Valid<ResetPassword>) -> laravel::Result<Redirect> {
@@ -1360,6 +1360,31 @@ async fn hashes_with_other_rounds_are_upgraded_when_users_log_in() {
 }
 
 #[tokio::test]
+async fn bcrypt_hashes_are_upgraded_to_argon2id_when_users_log_in() {
+    let users = Arc::new(Users::default());
+    let app = configure(&users).with_env("HASH_DRIVER", "argon2id").create();
+    let older = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .create();
+    let mut bytes = [0_u8; 16];
+    getrandom::fill(&mut bytes).expect("OS randomness");
+    let secret = hex::encode(bytes);
+    let stored = older.scope(async || hash::make(&secret).await).await.unwrap();
+    users.add("taylor@example.com", Some(stored));
+
+    let response = log_in(&app, &secret, false).await;
+    response.assert_redirect_to("http://localhost/dashboard");
+
+    let upgraded = users.get("taylor@example.com").password.unwrap();
+    assert!(
+        upgraded.as_str().starts_with("$argon2id$v=19$m=1024,t=1,p=1$"),
+        "the hash was upgraded to argon2id"
+    );
+    assert!(hash::check(&secret, &upgraded).await);
+    app.get("/dashboard").with_cookies_from(&response).await.assert_ok();
+}
+
+#[tokio::test]
 async fn users_without_a_password_cant_log_in_with_one() {
     let users = Arc::new(Users::default());
     let app = app(&users);
@@ -1714,8 +1739,10 @@ impl Dispatched {
 }
 
 /// Checks the credentials without logging the user in.
-async fn validate_credentials(auth: Auth<User>, Valid(form): Valid<Login>) -> laravel::Result<String> {
-    Ok(auth.validate(&form.email, &form.password).await?.is_some().to_string())
+async fn validate_credentials(auth: Auth<User>, Valid(form): Valid<Login>) -> laravel::Result<NoContent> {
+    auth.validate(&form.email, &form.password).await?;
+
+    Ok(NoContent)
 }
 
 /// Logs Taylor in inside a database transaction, noting when the transaction is about to commit.
@@ -1828,8 +1855,8 @@ async fn password_checks_share_the_default_limit_with_login_attempts() {
         app.post("/validate")
             .json(json!({ "email": "taylor@example.com", "password": "wrong-password" }))
             .await
-            .assert_ok()
-            .assert_see("false");
+            .assert_status(422)
+            .assert_invalid(&["email"]);
     }
     log_in(&app, &password, false)
         .await
@@ -1956,15 +1983,14 @@ async fn validation_dispatches_only_credentials_validated() {
     app.post("/validate")
         .form(json!({ "email": "taylor@example.com", "password": "secret-password" }))
         .await
-        .assert_ok()
-        .assert_see("true");
+        .assert_no_content();
     assert_eq!(dispatched.take(), ["validated 1"]);
 
     app.post("/validate")
         .form(json!({ "email": "taylor@example.com", "password": "wrong-password" }))
         .await
-        .assert_ok()
-        .assert_see("false");
+        .assert_redirect()
+        .assert_invalid_messages(&[("email", "These credentials do not match our records.")]);
     assert!(dispatched.take().is_empty());
 }
 
@@ -2224,6 +2250,13 @@ async fn reset_links_reset_the_password_once() {
     let (token, email) = reset_link(&app, "taylor@example.com").await.expect("a link is sent");
     assert_eq!(email, "taylor@example.com");
     fake.assert_nothing_dispatched();
+
+    app.get("/reset-password/wrong?email=taylor@example.com")
+        .header("accept", "application/json")
+        .await
+        .assert_status(422)
+        .assert_error::<auth::InvalidResetToken>()
+        .assert_invalid_messages(&[("email", INVALID_TOKEN)]);
 
     let response = reset(&app, &token, &email, "new-password").await;
     response.assert_redirect_to("http://localhost/login");
@@ -3443,20 +3476,19 @@ async fn validate_works_on_stateless_routes() {
     app.post("/api/validate")
         .json(json!({ "email": "taylor@example.com", "password": &secret }))
         .await
-        .assert_ok()
-        .assert_see("true");
+        .assert_no_content();
     app.post("/api/validate")
         .json(json!({ "email": "taylor@example.com", "password": "wrong-password" }))
         .await
-        .assert_ok()
-        .assert_see("false");
+        .assert_status(422)
+        .assert_error::<auth::InvalidCredentials>()
+        .assert_invalid_messages(&[("email", "These credentials do not match our records.")]);
 
     app.post("/api/guarded-validate")
         .header("authorization", "Bearer taylor@example.com")
         .json(json!({ "email": "taylor@example.com", "password": &secret }))
         .await
-        .assert_ok()
-        .assert_see("true");
+        .assert_no_content();
 
     app.get("/api/user")
         .await

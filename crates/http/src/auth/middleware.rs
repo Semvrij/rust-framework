@@ -43,6 +43,13 @@ impl MiddlewareConfig {
 #[derive(Clone, Copy)]
 pub(super) struct StatefulGuest;
 
+/// Makes a request that comes without HTTP, such as an MCP client's over stdio, a guest's instead of
+/// one that no guard protects.
+#[doc(hidden)]
+pub fn __mark_guest(extensions: &mut http::Extensions) {
+    extensions.insert(StatefulGuest);
+}
+
 struct StatefulApi(ChainLayer);
 
 impl StatefulApi {
@@ -124,11 +131,12 @@ pub(super) fn reject_guest(parts: &Parts) -> Error {
 #[track_caller]
 pub(super) fn reject_guest_for_scopes(parts: &Parts, scopes: &[String]) -> Error {
     if parts.extensions.get::<super::ErasedGuestUser>().is_none()
-        && built_registry(parts).is_some_and(|registry| registry.accepts_tokens(&parts.extensions))
+        && let Some(registry) = built_registry(parts)
+        && registry.accepts_tokens(parts)
     {
         let error = crate::http::request::bearer_token(&parts.headers).map(|_| "invalid_token");
 
-        return unauthenticated().with_header(http::header::WWW_AUTHENTICATE, super::tokens::challenge(error, scopes));
+        return unauthenticated().with_header(http::header::WWW_AUTHENTICATE, registry.challenge(parts, error, scopes));
     }
 
     unauthenticated()
@@ -540,7 +548,7 @@ impl Middleware for RequireVerifiedEmail {
         let custom_guard = request
             .extension::<super::ErasedRequestUser>()
             .is_some_and(|user| !user.acting_as);
-        let token_route = !custom_guard && registry.accepts_tokens(&request.parts().extensions);
+        let token_route = !custom_guard && registry.accepts_tokens(request.parts());
 
         let notice = match registry.guard()?.email_verified(&request).await? {
             Some(true) => return Ok(next.run(request).await),

@@ -253,6 +253,31 @@ async fn function_commands_return_exit_statuses() {
     app.command("queue:check --fail").await.assert_exit_code(3);
 }
 
+#[command("queue:inspect")]
+async fn inspect_queue(console: &mut Console) -> laravel::Result<u8> {
+    console.call(["queue:list", "--redis", "-n", "-v"]).await;
+    let name = console.ask("Queue?").await?;
+    console.very_verbose(format!("Checking {name}."));
+
+    Ok(console.call(["queue:check", "--fail"]).await)
+}
+
+#[tokio::test]
+async fn a_command_calls_other_commands_on_its_console() {
+    let app = configure()
+        .with_commands(|commands, _| {
+            commands.add::<inspect_queue>();
+        })
+        .create();
+
+    app.command("queue:inspect -vv")
+        .expects_question("Queue?", "emails")
+        .await
+        .assert_exit_code(3)
+        .assert_output_contains("redis")
+        .assert_error_output_contains("Checking emails.");
+}
+
 #[tokio::test]
 async fn flattened_and_conflicting_options_work() {
     let app = configure().create();

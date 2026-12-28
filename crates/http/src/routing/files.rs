@@ -82,7 +82,7 @@ impl Routing {
 
     #[doc(hidden)]
     pub fn collect(self) -> RouteFiles {
-        let api_prefix = self.api_prefix.unwrap_or_else(|| "/api".to_owned());
+        let api_prefix = api_prefix_of(&self).to_owned();
         let mut files = RouteFiles::default();
 
         // A URI under the API prefix that matches no route gets a JSON `404`, like the errors of...
@@ -114,6 +114,12 @@ impl Routing {
 
         files
     }
+}
+
+/// The prefix of the application's API routes.
+#[must_use]
+pub fn api_prefix_of(routing: &Routing) -> &str {
+    routing.api_prefix.as_deref().unwrap_or("/api")
 }
 
 impl std::fmt::Debug for Routing {

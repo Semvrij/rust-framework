@@ -26,6 +26,8 @@ pub mod url;
 
 pub use self::files::Routing;
 #[doc(hidden)]
+pub use self::files::api_prefix_of;
+#[doc(hidden)]
 pub use self::handler::HandlerId;
 pub use self::handler::{__debug, Handler, RouteHandler};
 pub use self::middleware::{ValidateSignature, ValidateSignatureIgnoring};

@@ -88,7 +88,7 @@ fn sampler(sampler: config::opentelemetry::Sampler) -> Sampler {
 
 pub(super) fn layer(provider: &SdkTracerProvider, config: &Config) -> BoxedLayer {
     let spans = filter_fn(|metadata| metadata.is_span() && *metadata.level() <= Level::DEBUG);
-    let events = EnvFilter::new(config.logging.level.as_str()).and(filter_fn(|metadata| {
+    let events = super::logging::env_filter(&config.logging.level).and(filter_fn(|metadata| {
         metadata.is_event() && exports_as_written(metadata)
     }));
     let framework_events = EnvFilter::new(config.logging.level.as_str()).and(filter_fn(|metadata| {

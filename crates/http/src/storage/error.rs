@@ -24,6 +24,12 @@ pub struct NotFound {
 }
 
 impl NotFound {
+    /// Creates a missing-file error for `path`.
+    #[must_use]
+    pub fn new(path: impl Into<String>) -> Self {
+        Self { path: path.into() }
+    }
+
     /// The file's path on its disk.
     #[must_use]
     pub fn path(&self) -> &str {
@@ -109,6 +115,12 @@ pub struct DeleteFailed {
 }
 
 impl DeleteFailed {
+    /// Creates a deletion error listing the paths that couldn't be deleted and why.
+    #[must_use]
+    pub const fn new(failures: Vec<(String, Error)>) -> Self {
+        Self { failures }
+    }
+
     /// The path of each file that couldn't be deleted, with the reason.
     #[must_use]
     pub fn failures(&self) -> &[(String, Error)] {

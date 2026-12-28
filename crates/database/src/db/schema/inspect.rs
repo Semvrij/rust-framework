@@ -572,7 +572,8 @@ async fn indexes(
             .query(
                 "select ic.relname as name, (select string_agg(a.attname, ',' order by k.position) \
                  from unnest(i.indkey::int2[]) with ordinality as k(attnum, position) \
-                 join pg_attribute a on a.attrelid = i.indrelid and a.attnum = k.attnum) as columns, \
+                 join pg_attribute a on a.attrelid = i.indrelid and a.attnum = k.attnum \
+                 where i.indexprs is null and k.position <= i.indnkeyatts) as columns, \
                  i.indisunique::int as is_unique, i.indisprimary::int as is_primary \
                  from pg_index i join pg_class ic on ic.oid = i.indexrelid \
                  where i.indrelid = to_regclass($1) order by ic.relname"
@@ -581,7 +582,8 @@ async fn indexes(
             .bind(table.quoted(driver)),
         Driver::MySql | Driver::MariaDb => {
             on.query(
-                "select index_name as `name`, group_concat(column_name order by seq_in_index separator ',') as `columns`, \
+                "select index_name as `name`, case when count(column_name) = count(*) \
+                 then group_concat(column_name order by seq_in_index separator ',') end as `columns`, \
                  (min(non_unique) = 0) as `is_unique`, (index_name = 'PRIMARY') as `is_primary` \
                  from information_schema.statistics where table_schema = coalesce(?, database()) and table_name = ? \
                  group by index_name order by index_name"
@@ -592,7 +594,7 @@ async fn indexes(
         }
         Driver::Sqlite => {
             on.query(
-                "select l.name as name, (select group_concat(name, ',') from \
+                "select l.name as name, (select case when count(name) = count(*) then group_concat(name, ',') end from \
                  (select name from pragma_index_info(l.name, ?2) order by seqno)) as columns, \
                  l.\"unique\" as is_unique, (l.origin = 'pk') as is_primary \
                  from pragma_index_list(?1, ?2) l order by l.name"

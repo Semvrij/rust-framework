@@ -117,7 +117,7 @@ impl CurrentRoute {
         &self.params
     }
 
-    pub(super) fn with_from_parts<R>(parts: &http::request::Parts, f: impl FnOnce(&Self) -> R) -> Option<R> {
+    pub(crate) fn with_from_parts<R>(parts: &http::request::Parts, f: impl FnOnce(&Self) -> R) -> Option<R> {
         if let Some(route) = parts.extensions.get::<Self>() {
             return Some(f(route));
         }
@@ -184,6 +184,18 @@ pub struct RouteTable {
     handlers: HashMap<HandlerId, Vec<usize>>,
     /// For each name that a template's `route("..")` accepts, the handlers it can mean.
     names: HashMap<&'static str, Vec<HandlerId>>,
+    ungrouped: matchit::Router<()>,
+    has_api: bool,
+}
+
+/// Whether a route in no group handles `path` on every host.
+pub fn is_ungrouped(table: &RouteTable, path: &str) -> bool {
+    table.ungrouped.at(path).is_ok()
+}
+
+/// Whether the `api` group has routes.
+pub const fn has_api(table: &RouteTable) -> bool {
+    table.has_api
 }
 
 impl RouteTable {
@@ -608,6 +620,13 @@ fn partition(files: RouteFiles, middleware: &MiddlewareConfig) -> (RouteTable, I
 
     for (order, route) in files.routes.into_iter().enumerate() {
         table.record(&route, middleware);
+        table.has_api |= route.group == Some(Group::Api);
+        if route.group.is_none() && route.domain.is_none() {
+            for path in super::pattern::paths(&route.uri).unwrap_or_default() {
+                // Another method's route may have the same path, and `check` reports invalid ones...
+                let _ = table.ungrouped.insert(path, ());
+            }
+        }
         domains
             .entry(route.domain.clone())
             .or_default()

@@ -136,6 +136,7 @@ jobs:
             --test future_depth \
             --test relation_cycles \
             --test model_users \
+            --test oauth \
             --test feature_names \
             -- --include-ignored \
             --skip redis::cluster_connections_route_concurrent_commands_across_nodes \
@@ -146,6 +147,12 @@ jobs:
 
       - name: Test AI suite
         run: cargo test --all-features --test ai
+
+      - name: Test MCP suite
+        run: cargo test --all-features --test mcp
+
+      - name: Test MCP conformance
+        run: scripts/mcp-conformance
 
   test-database:
     name: Tests (Database)

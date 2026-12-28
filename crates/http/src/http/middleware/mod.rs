@@ -15,6 +15,8 @@ mod throttle;
 pub use self::cache::CacheHeaders;
 pub use self::cors::HandleCors;
 pub use self::hosts::TrustHosts;
+#[doc(hidden)]
+pub use self::input::__clean_input;
 pub use self::input::{ConvertEmptyStringsToNull, TrimStrings};
 pub use self::limits::{LimitBody, LimitUploads, TimedOut, Timeout};
 pub use self::proxies::InvalidProxy;

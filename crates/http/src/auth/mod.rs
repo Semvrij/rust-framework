@@ -1,5 +1,7 @@
 //! `laravel::auth`, which the `laravel-rust` package documents.
 
+#[cfg(feature = "database")]
+mod bearer;
 mod guard;
 mod middleware;
 #[doc(hidden)]
@@ -21,14 +23,18 @@ use jiff::ZonedDateTimeArithmetic;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
+#[cfg(feature = "database")]
+#[doc(hidden)]
+pub use self::bearer::{BearerTokens, IssuedToken, TokenResource, parse_id};
 pub use self::guard::{
-    Auth, Authenticated, PendingAttempt, PendingLogin, PendingTwoFactor, TwoFactor, TwoFactorRequired,
+    Auth, Authenticated, InvalidCredentials, PendingAttempt, PendingLogin, PendingTwoFactor, TwoFactor,
+    TwoFactorRequired,
 };
 #[doc(hidden)]
 pub use self::guard::{AuthCache, RequestUser, pending_two_factor_code};
 use self::guard::{ErasedGuestUser, ErasedRequestUser};
 #[doc(hidden)]
-pub use self::middleware::unauthenticated;
+pub use self::middleware::{__mark_guest, unauthenticated};
 pub use self::middleware::{
     Authenticate, AuthenticateVia, RedirectIfAuthenticated, RequirePassword, RequireVerifiedEmail,
 };
@@ -627,6 +633,8 @@ pub struct AuthConfig {
     guard: Option<Arc<dyn ErasedGuard>>,
     #[cfg(feature = "database")]
     tokens: Option<TokenConfig>,
+    #[cfg(feature = "database")]
+    issuer: Option<Arc<dyn BearerTokens>>,
     marks: pages::Marks,
     remember_for: Option<Duration>,
 }
@@ -724,6 +732,10 @@ impl AuthConfig {
 
 /// Framework-only helpers on [`AuthConfig`].
 pub trait AuthConfigInternals {
+    /// Accepts another issuer's bearer tokens wherever personal access tokens work.
+    #[cfg(feature = "database")]
+    fn accept_tokens_from(&mut self, issuer: Arc<dyn BearerTokens>);
+
     /// Builds the registry, along with any problems with the verification pages.
     ///
     /// # Errors
@@ -733,6 +745,11 @@ pub trait AuthConfigInternals {
 }
 
 impl AuthConfigInternals for AuthConfig {
+    #[cfg(feature = "database")]
+    fn accept_tokens_from(&mut self, issuer: Arc<dyn BearerTokens>) {
+        self.issuer = Some(issuer);
+    }
+
     fn finish(self) -> std::result::Result<(Registry, Vec<String>), Vec<String>> {
         if !self.marks.conflicts.is_empty() {
             return Err(self.marks.conflicts);
@@ -740,6 +757,13 @@ impl AuthConfigInternals for AuthConfig {
         #[cfg(feature = "database")]
         if self.tokens.is_some() && self.guard.is_none() {
             return Err(vec!["personal access tokens need a user provider: register `auth.session::<Users>()` alongside `auth.tokens()`".into()]);
+        }
+
+        #[cfg(feature = "database")]
+        if self.issuer.is_some() && self.guard.is_none() {
+            return Err(vec![
+                "OAuth needs a user provider: register `auth.session::<Users>()` in `with_auth`".into(),
+            ]);
         }
 
         let verifies_emails = self.guard.as_ref().is_some_and(|guard| guard.verifies_emails());
@@ -754,6 +778,8 @@ impl AuthConfigInternals for AuthConfig {
             guard: self.guard,
             #[cfg(feature = "database")]
             tokens: self.tokens,
+            #[cfg(feature = "database")]
+            issuer: self.issuer,
             pages: self.marks.pages,
             remember_for: self.remember_for.unwrap_or(guard::DEFAULT_REMEMBER_LIFETIME),
         };
@@ -777,6 +803,8 @@ pub struct Registry {
     guard: Option<Arc<dyn ErasedGuard>>,
     #[cfg(feature = "database")]
     tokens: Option<TokenConfig>,
+    #[cfg(feature = "database")]
+    issuer: Option<Arc<dyn BearerTokens>>,
     pub pages: Pages,
     remember_for: Duration,
 }
@@ -830,33 +858,76 @@ impl Registry {
         Ok(config)
     }
 
-    fn accepts_tokens(&self, extensions: &http::Extensions) -> bool {
+    fn accepts_tokens(&self, parts: &http::request::Parts) -> bool {
         #[cfg(not(feature = "database"))]
         {
-            let _ = extensions;
+            let _ = parts;
             false
         }
         #[cfg(feature = "database")]
-        {
-            use crate::routing::{CurrentRoute, Group};
-            if self.tokens.is_none() || extensions.get::<crate::session::Session>().is_some() {
-                return false;
+        self.token_resource(parts).is_some()
+    }
+
+    /// What a bearer token must be for to authenticate this request, or `None` when the route
+    /// doesn't accept tokens.
+    #[cfg(feature = "database")]
+    fn token_resource(&self, parts: &http::request::Parts) -> Option<TokenResource> {
+        use crate::routing::{CurrentRoute, Group};
+        let extensions = &parts.extensions;
+        if (self.tokens.is_none() && self.issuer.is_none()) || extensions.get::<crate::session::Session>().is_some() {
+            return None;
+        }
+        let (group, has_domain) =
+            CurrentRoute::with_from_parts(parts, |route| (route.group(), route.domain().is_some())).unzip();
+        match group {
+            Some(Some(Group::Api)) => Some(TokenResource::Api),
+            Some(None) => {
+                let uri = extensions
+                    .get::<axum::extract::OriginalUri>()
+                    .map_or(&parts.uri, |original| &original.0);
+                let path = uri.path();
+                Some(TokenResource::Route(if has_domain == Some(true) {
+                    let origin = crate::http::request::origin(&parts.headers, &parts.uri);
+                    format!("{}{path}", crate::http::middleware::hosts::host_of(&origin))
+                } else {
+                    path.to_owned()
+                }))
             }
-            let group = extensions.get::<CurrentRoute>().map(CurrentRoute::group).or_else(|| {
-                crate::context::Context::with_current(|context| {
-                    let route = context.request()?.current_route()?;
-                    Some(route.downcast_ref::<CurrentRoute>()?.group())
-                })
-                .flatten()
-            });
             // Global middleware run before the route is known, and a user they load from a token would...
             // stay logged in on a `web` route...
-            matches!(group, Some(Some(Group::Api) | None))
+            Some(Some(Group::Web)) | None => None,
         }
     }
 
+    #[cfg(feature = "database")]
+    fn presented(&self, token: &str, resource: TokenResource) -> bearer::Presented {
+        bearer::Presented {
+            personal: self.tokens.as_ref().and_then(|_| tokens::Bearer::parse(token)),
+            issuer: self
+                .issuer
+                .as_ref()
+                .map(|issuer| (Arc::clone(issuer), token.to_owned(), resource)),
+        }
+    }
+
+    /// The `Bearer` challenge for a request to a route that needs `scopes`.
+    fn challenge(&self, parts: &http::request::Parts, error: Option<&str>, scopes: &[String]) -> String {
+        #[cfg(not(feature = "database"))]
+        let parameter = {
+            let _ = parts;
+            None
+        };
+        #[cfg(feature = "database")]
+        let parameter = self
+            .issuer
+            .as_ref()
+            .and_then(|issuer| issuer.challenge(&self.token_resource(parts)?, scopes));
+
+        tokens::challenge(error, parameter, scopes)
+    }
+
     fn guard_for_request(&self, request: &Request) -> Option<&dyn ErasedGuard> {
-        if !self.accepts_tokens(&request.parts().extensions) {
+        if !self.accepts_tokens(request.parts()) {
             request.extension::<crate::session::Session>()?;
         }
 
@@ -925,6 +996,13 @@ pub(crate) trait ErasedGuard: Any + Send + Sync {
 
     fn scopes<'a>(&'a self, request: &'a Request) -> BoxFuture<'a, Result<Option<Scopes>>>;
 
+    /// The record of the token that a [`BearerTokens`] issuer accepted for this request.
+    #[cfg(feature = "database")]
+    fn issued_token<'a>(
+        &'a self,
+        parts: &'a http::request::Parts,
+    ) -> BoxFuture<'a, Result<Option<Arc<dyn Any + Send + Sync>>>>;
+
     /// The name of the guard's user type.
     fn user_type(&self) -> &'static str;
 
@@ -977,6 +1055,39 @@ pub async fn user_id(request: &Request) -> Result<Option<(serde_json::Value, &'s
     };
 
     Ok(guard.user_id(request).await?.map(|id| (id, guard.id_column())))
+}
+
+/// The ID of the session guard's user, for code that acts for that user type only. A request guard
+/// may have authenticated a user of another type, whose ID could also be one of the session guard's.
+///
+/// # Errors
+///
+/// Fails when there's no session guard, or the user can't be loaded.
+#[cfg(feature = "database")]
+pub async fn session_user_id(request: &Request) -> Result<Option<serde_json::Value>> {
+    let registry = services(&request.parts().extensions)?.resolve::<Registry>().await?;
+
+    registry.guard()?.user_id(request).await
+}
+
+/// The record of type `T` of the token that a [`BearerTokens`] issuer accepted for this request, or
+/// `None` when something else authenticated the request.
+///
+/// # Errors
+///
+/// Fails when there's no session guard, or the user can't be loaded.
+#[cfg(feature = "database")]
+pub async fn issued_token<T: Send + Sync + 'static>(parts: &http::request::Parts) -> Result<Option<Arc<T>>> {
+    let registry = services(&parts.extensions)?.resolve::<Registry>().await?;
+    if parts.extensions.get::<ErasedRequestUser>().is_some() || registry.token_resource(parts).is_none() {
+        return Ok(None);
+    }
+
+    Ok(registry
+        .guard()?
+        .issued_token(parts)
+        .await?
+        .and_then(|token| token.downcast().ok()))
 }
 
 /// Returns `Ok(true)` when the request has a logged-in user, for `#[validate(authenticated)]`. A
