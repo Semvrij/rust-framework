@@ -3,4 +3,5 @@
 
 pub mod client;
 
+pub use client::pending::provider_request;
 pub use laravel_core::http::*;

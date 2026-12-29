@@ -67,7 +67,19 @@ pub struct Client {
     before_sending: Vec<BeforeSending>,
     pub(super) after_response: Vec<AfterResponse>,
     configure_transport: Vec<ConfigureTransport>,
-    transport: Arc<OnceLock<Result<reqwest::Client, InvalidRequest>>>,
+    transports: Arc<Transports>,
+}
+
+#[derive(Default)]
+struct Transports {
+    standard: OnceLock<Result<reqwest::Client, InvalidRequest>>,
+    provider: OnceLock<Result<reqwest::Client, InvalidRequest>>,
+}
+
+fn provider_transport(transport: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    transport
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
 }
 
 impl Client {
@@ -83,7 +95,7 @@ impl Client {
             before_sending: Vec::new(),
             after_response: Vec::new(),
             configure_transport: Vec::new(),
-            transport: Arc::new(OnceLock::new()),
+            transports: Arc::default(),
         }
     }
 
@@ -91,11 +103,7 @@ impl Client {
     /// provider, and that the transport never retries, so a queued delivery's tries are the only ones.
     #[doc(hidden)]
     pub fn for_provider() -> Self {
-        Self::new().configure_transport(|transport| {
-            transport
-                .redirect(reqwest::redirect::Policy::none())
-                .retry(reqwest::retry::never())
-        })
+        Self::new().configure_transport(provider_transport)
     }
 
     /// Start a `GET` request using this client's settings, hooks, and shared connections.
@@ -185,7 +193,7 @@ impl Client {
     #[must_use]
     pub fn connect_timeout(mut self, timeout: impl Into<ZonedDateTimeArithmetic>) -> Self {
         self.connect_timeout = exact_duration(timeout);
-        self.transport = Arc::new(OnceLock::new());
+        self.transports = Arc::default();
         self
     }
 
@@ -212,7 +220,7 @@ impl Client {
         configure: impl Fn(reqwest::ClientBuilder) -> reqwest::ClientBuilder + Send + Sync + 'static,
     ) -> Self {
         self.configure_transport.push(Arc::new(configure));
-        self.transport = Arc::new(OnceLock::new());
+        self.transports = Arc::default();
         self
     }
 
@@ -291,6 +299,7 @@ impl Client {
             timeout: pending.timeout.unwrap_or(self.timeout),
             total_timeout: pending.total_timeout,
             streaming,
+            provider: pending.provider,
             ensure_successful: pending.ensure_successful,
             redact_url: pending.redact_url,
             retry: pending.retry,
@@ -301,10 +310,12 @@ impl Client {
     }
 
     pub(super) fn transport<'a>(&'a self, request: &'a Prepared) -> Result<&'a reqwest::Client, &'a InvalidRequest> {
-        let cache = if request.configure_transport.is_empty() {
-            &*self.transport
-        } else {
+        let cache = if !request.configure_transport.is_empty() {
             &request.transport
+        } else if request.provider {
+            &self.transports.provider
+        } else {
+            &self.transports.standard
         };
         if let Some(transport) = cache.get() {
             return transport.as_ref();
@@ -316,6 +327,9 @@ impl Client {
         }
         for configure in self.configure_transport.iter().chain(&request.configure_transport) {
             builder = configure(builder);
+        }
+        if request.provider {
+            builder = provider_transport(builder);
         }
         let transport = builder
             .build()
@@ -338,8 +352,17 @@ pub(super) async fn open(
         )
     };
 
+    let provider = pending.provider;
+    let ensure_successful = pending.ensure_successful;
     for hook in &client.before_sending {
         pending = hook(pending);
+    }
+
+    // A hook's retry would replay a single-use code and turn the provider's OAuth error into a status error...
+    if provider {
+        pending.provider = true;
+        pending.retry = None;
+        pending.ensure_successful = ensure_successful;
     }
 
     let request = client.prepare(pending, &context.config().app.base_path, streaming)?;

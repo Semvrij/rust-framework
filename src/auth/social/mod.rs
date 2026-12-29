@@ -37,10 +37,10 @@ mod providers;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::LazyLock;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use laravel_client::http::provider_request;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -54,11 +54,8 @@ pub use self::fake::{FakeUser, SocialFake, fake};
 use crate::config::social::{Credentials, Social};
 use crate::context::{Context, Internals};
 use crate::http::Redirect;
-use crate::http::client::Client;
 use crate::session::{Session, SessionInternals as _};
 use crate::time::Timestamp;
-
-static CLIENT: LazyLock<Client> = LazyLock::new(Client::for_provider);
 
 /// The parameters social login sets on the authorization URL itself.
 const RESERVED: [&str; 7] = [
@@ -602,7 +599,7 @@ async fn exchange(
     login: &PendingLogin,
     code: &str,
 ) -> Result<TokenResponse, Error> {
-    let response = CLIENT
+    let response = provider_request()
         .post(driver.token_url())
         .accept_json()
         .form([

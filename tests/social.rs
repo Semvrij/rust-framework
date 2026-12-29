@@ -296,7 +296,11 @@ async fn id_tokens_for_another_client_are_rejected() {
 
 #[tokio::test]
 async fn github_logins_read_the_profile_and_the_primary_email() {
-    let app = configure().create();
+    let app = configure()
+        .with_services(|app| {
+            app.instance(client::Client::new().before_sending(|request| request.header("x-tenant", "acme")));
+        })
+        .create();
     app.scope(async || {
         let http = client::fake()
             .with(
@@ -356,6 +360,9 @@ async fn github_logins_read_the_profile_and_the_primary_email() {
                 && request.has_header("authorization", "Bearer gho_token")
                 && request.has_header("user-agent", "Laravel")
         });
+        for request in http.sent() {
+            assert_eq!(request.header("x-tenant"), Some("acme"), "{}", request.url());
+        }
     })
     .await;
 }
