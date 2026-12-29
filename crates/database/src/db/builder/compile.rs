@@ -720,27 +720,22 @@ impl Compiler<'_> {
 
     /// Write the left side of a comparison, and decide how the values compared with it bind.
     fn compared(&mut self, left: &Expr, values: &[&Expr]) -> Result<Operand> {
-        let Expr(ExprKind::Json(path)) = left else {
-            let operand = match self.driver {
-                Driver::MySql => Operand::CastJson,
-                Driver::MariaDb if values.iter().all(|value| is_json(value)) => Operand::NormalizedJson,
-                Driver::Sqlite if self.computed(left) => Operand::Numeric,
-                Driver::Postgres | Driver::MariaDb | Driver::Sqlite => Operand::Plain,
-            };
-            if operand == Operand::NormalizedJson {
-                self.normalized_json(left)?;
-            } else {
-                self.expr(left)?;
-            }
-
-            return Ok(operand);
-        };
+        let is_path = matches!(left.0, ExprKind::Json(_));
         let operand = match self.driver {
-            Driver::Postgres if values.iter().all(|value| is_json_scalar(value)) => Operand::Jsonb,
-            Driver::MySql | Driver::MariaDb => Operand::BooleanText,
-            Driver::Postgres | Driver::Sqlite => Operand::Plain,
+            Driver::Postgres if is_path && values.iter().all(|value| is_json_scalar(value)) => Operand::Jsonb,
+            Driver::MySql if is_path && !values.iter().all(|value| is_json(value)) => Operand::BooleanText,
+            Driver::MySql => Operand::CastJson,
+            Driver::MariaDb if values.iter().all(|value| is_json(value)) => Operand::NormalizedJson,
+            Driver::MariaDb if is_path => Operand::BooleanText,
+            Driver::Sqlite if !is_path && self.computed(left) => Operand::Numeric,
+            Driver::Postgres | Driver::MariaDb | Driver::Sqlite => Operand::Plain,
         };
-        self.json_read(path, operand == Operand::Jsonb)?;
+
+        match (&left.0, operand) {
+            (_, Operand::NormalizedJson) => self.normalized_json(left)?,
+            (ExprKind::Json(path), Operand::Jsonb | Operand::CastJson) => self.json_read(path, true)?,
+            _ => self.expr(left)?,
+        }
 
         Ok(operand)
     }
@@ -783,7 +778,11 @@ impl Compiler<'_> {
 
     fn normalized_json(&mut self, expr: &Expr) -> Result<()> {
         self.sql.push_str("json_normalize(");
-        self.expr(expr)?;
+        if let ExprKind::Json(path) = &expr.0 {
+            self.json_read(path, true)?;
+        } else {
+            self.expr(expr)?;
+        }
         self.sql.push(')');
 
         Ok(())
@@ -980,12 +979,12 @@ impl Compiler<'_> {
         Ok(())
     }
 
-    /// Read the value at a JSON path as text, or as `jsonb` on PostgreSQL when `jsonb` is set.
-    fn json_read(&mut self, path: &JsonPath, jsonb: bool) -> Result<()> {
+    /// Read a JSON path, keeping its JSON type for comparisons with JSON values.
+    fn json_read(&mut self, path: &JsonPath, as_json: bool) -> Result<()> {
         match self.driver {
             // `->` reads a JSON null as the `jsonb` value `null`, which compares like any other value,
             // so `nullif` reads it as NULL, as `->>` does.
-            Driver::Postgres if jsonb => {
+            Driver::Postgres if as_json => {
                 self.sql.push_str("nullif(");
                 self.column_name(&path.column);
                 self.sql.push_str("::jsonb");
@@ -1000,9 +999,15 @@ impl Compiler<'_> {
             Driver::MySql | Driver::MariaDb => {
                 self.sql.push_str("case when json_type(");
                 self.json_extract(path)?;
-                self.sql.push_str(") <> json_type('null') then json_unquote(");
-                self.json_extract(path)?;
-                self.sql.push_str(") end");
+                self.sql.push_str(") <> json_type('null') then ");
+                if as_json {
+                    self.json_extract(path)?;
+                } else {
+                    self.sql.push_str("json_unquote(");
+                    self.json_extract(path)?;
+                    self.sql.push(')');
+                }
+                self.sql.push_str(" end");
             }
             Driver::Sqlite => self.json_extract(path)?,
         }

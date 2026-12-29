@@ -1602,7 +1602,8 @@ async fn rows_as_tuples() -> laravel::Result<()> {
 
 async fn json_paths() -> laravel::Result<()> {
     let users = || db::table("qb_users");
-    let options = json!({ "theme": "light", "size": 3, "enabled": true, "tags": ["a"] });
+    let tags = json!(["a", "b"]);
+    let options = json!({ "theme": "light", "size": 3, "enabled": true, "tags": tags });
     let id = users()
         .insert_get_id(
             values! { name: "Json", email: "json@example.com", options: &options },
@@ -1622,11 +1623,17 @@ async fn json_paths() -> laravel::Result<()> {
     assert_eq!(json_user.value::<String>("options->tags[0]").await?, Some("a".into()));
 
     let other = json!({ "theme": "dark" });
+    let reversed = json!(["b", "a"]);
     for (condition, matches) in [
         (col("options").eq(&options), 1),
         (col("options").ne(&options), 0),
         (col("options").is_in([&other, &options]), 1),
         (col("options").is_not_in([&other, &options]), 0),
+        (col("options->tags").eq(&tags), 1),
+        (col("options->tags").eq(&reversed), 0),
+        (col("options->tags").ne(&tags), 0),
+        (col("options->tags").is_in([&reversed, &tags]), 1),
+        (col("options->tags").is_not_in([&reversed, &tags]), 0),
     ] {
         assert_eq!(
             json_user.clone().filter(condition.clone()).count().await?,
