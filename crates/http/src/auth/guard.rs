@@ -1275,7 +1275,7 @@ impl<U: Authenticatable> Auth<U> {
     fn set_user(&self, user: Loaded<U>) {
         match &user {
             Loaded::NotYet | Loaded::Guest => {}
-            Loaded::User(user) | Loaded::Limited(user, _) => remember_for_error_reporting(&**user),
+            Loaded::User(user) | Loaded::Limited(user, _, _) => remember_for_error_reporting(&**user),
             #[cfg(feature = "database")]
             Loaded::Token(user, _) => remember_for_error_reporting(&**user),
         }
