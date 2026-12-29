@@ -62,6 +62,7 @@ pub use self::workflow::{RunsWorkflows, TestRun, TestWorkflow};
 pub(crate) use laravel_core::testing::fake_stack::{FakeGuard, FakeStack};
 
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use crate::Error;
@@ -76,14 +77,39 @@ fn find_error<E: std::error::Error + Send + Sync + 'static>(error: &Error) -> Op
         .or_else(|| error.chain().find_map(|cause| cause.downcast_ref::<E>()))
 }
 
-/// Run the future that [`crate::test`] generates, on a new single-threaded runtime.
+/// Run a future on a new single-threaded runtime.
 #[doc(hidden)]
 pub fn __run<F: Future>(future: F) -> F::Output {
+    __run_boxed(Box::pin(future))
+}
+
+/// Run the future of a test that [`crate::test`] generates, on a new single-threaded runtime.
+///
+/// The future is boxed, so the runtime is compiled once per return type and not once per test.
+#[doc(hidden)]
+pub fn __run_boxed<T>(future: Pin<Box<dyn Future<Output = T> + '_>>) -> T {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .expect("the test runtime couldn't be created")
         .block_on(future)
+}
+
+/// Run a test that [`crate::test`] generates in the scope of the application `factory` creates.
+///
+/// The factory runs inside the runtime, so it may use Tokio. Like [`__run_boxed`], this is
+/// compiled once per return type.
+#[doc(hidden)]
+pub fn __run_scoped<T>(
+    factory: fn() -> Application,
+    name: &str,
+    body: fn(Application) -> Pin<Box<dyn Future<Output = T>>>,
+) -> T {
+    __run_boxed(Box::pin(async move {
+        let application = factory();
+        __seed_test(&application, name);
+        application.scope(async || body(application.clone()).await).await
+    }))
 }
 
 /// Seed the test application's factory faker from the test's name unless already seeded.
