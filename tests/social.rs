@@ -402,6 +402,34 @@ async fn redirect_uris_replace_the_default_callback_url() {
     .await;
 }
 
+#[tokio::test]
+async fn a_login_can_change_the_callback_url_without_replacing_the_client() {
+    async fn connect() -> laravel::Result<Redirect> {
+        social::provider("gitlab")
+            .redirect_uri("/settings/connections/gitlab/callback")
+            .redirect()
+    }
+
+    async fn connected() -> laravel::Result<String> {
+        Ok(social::user("gitlab").await?.id)
+    }
+
+    let server = oauth_server::start("/oauth/userinfo", json!({ "sub": "1234" })).await;
+    let app = with_gitlab(&server)
+        .with_env("GITLAB_REDIRECT_URI", "/login/gitlab/callback")
+        .with_routing(|routing, _| {
+            routing.web(|route| {
+                route.get("/auth/gitlab/redirect", connect);
+                route.get("/settings/connections/gitlab/callback", connected);
+            });
+        })
+        .create();
+
+    let response = log_in_through(&app, "gitlab").await;
+    response.assert_ok();
+    assert_eq!(response.text(), "1234");
+}
+
 #[laravel::query]
 struct SignIn {
     context: Option<String>,
