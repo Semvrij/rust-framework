@@ -783,6 +783,28 @@ async fn added_providers_log_in_through_the_real_oauth_flow() {
 }
 
 #[tokio::test]
+async fn token_responses_may_list_granted_scopes_as_an_array() {
+    let app = with_gitlab("https://gitlab.example.com").create();
+    app.scope(async || {
+        let _http = client::fake()
+            .with(
+                "gitlab.example.com/oauth/token",
+                json!({ "access_token": "access", "scope": ["user:read:email", "openid"] }),
+            )
+            .with("gitlab.example.com/oauth/userinfo", json!({ "sub": "1234" }))
+            .prevent_stray_requests();
+
+        let (started, query) = start(&app, Provider::new("gitlab")).await;
+        let callback = format!("state={}&code=a1b2", query["state"]);
+        finish(&app, Provider::new("gitlab"), &started, &callback)
+            .await
+            .assert_ok()
+            .assert_json_path("scopes", ["user:read:email", "openid"]);
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn added_providers_without_credentials_are_not_found() {
     let app = with_gitlab("http://127.0.0.1:9")
         .with_config(|config, _| {

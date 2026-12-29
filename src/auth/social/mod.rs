@@ -640,9 +640,8 @@ async fn exchange(
     }
     if !response.successful() {
         return Err(Error::Provider(format!(
-            "{label} refused the token exchange with HTTP {}: {}",
-            response.status().as_u16(),
-            response.text()
+            "{label} refused the token exchange with HTTP {}",
+            response.status().as_u16()
         )));
     }
 
@@ -656,8 +655,28 @@ struct TokenResponse {
     access_token: String,
     refresh_token: Option<String>,
     expires_in: Option<i64>,
-    scope: Option<String>,
+    #[serde(default, deserialize_with = "granted_scopes")]
+    scope: Vec<String>,
     id_token: Option<String>,
+}
+
+fn granted_scopes<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Scopes {
+        String(String),
+        Array(Vec<String>),
+    }
+
+    Ok(match Option::<Scopes>::deserialize(deserializer)? {
+        Some(Scopes::String(scopes)) => scopes
+            .split([' ', ','])
+            .filter(|scope| !scope.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        Some(Scopes::Array(scopes)) => scopes,
+        None => Vec::new(),
+    })
 }
 
 impl TokenResponse {
@@ -673,14 +692,7 @@ impl TokenResponse {
             access: self.access_token,
             refresh: self.refresh_token,
             expires_at,
-            scopes: self
-                .scope
-                .as_deref()
-                .unwrap_or_default()
-                .split([' ', ','])
-                .filter(|scope| !scope.is_empty())
-                .map(str::to_owned)
-                .collect(),
+            scopes: self.scope,
         }
     }
 }
