@@ -807,6 +807,39 @@ impl Agent for RefundAgent {
 }
 
 #[tokio::test]
+async fn a_sub_agent_that_needs_approval_fails_the_parents_call() -> Result<()> {
+    test_app()
+        .scope(async || {
+            let refunded = Arc::new(Mutex::new(Vec::new()));
+            let billing = ai::tools::agent("billing", "Handle refunds.", {
+                let refunded = Arc::clone(&refunded);
+                move || RefundAgent {
+                    threshold_cents: 0,
+                    refunded: Arc::clone(&refunded),
+                }
+            });
+            let _fake = ai::fake()
+                .script::<SupportAgent>([
+                    Reply::call("billing", json!({ "prompt": "Refund order 42" })),
+                    Reply::text("I couldn't refund that order."),
+                ])
+                .script::<RefundAgent>([Reply::call(
+                    "issue_refund",
+                    json!({ "order_id": 42, "amount_cents": 12_000 }),
+                )]);
+
+            let response = SupportAgent::default().prompt("Refund order 42").tool(billing).await?;
+
+            assert!(!response.is_awaiting_approval());
+            assert!(response.steps[0].tool_results[0].failed);
+            assert_eq!(response.output, "I couldn't refund that order.");
+            assert!(refunded.lock().unwrap().is_empty());
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
 async fn tool_approvals_pause_edit_reject_and_mismatch() {
     let app = test_app();
     app.scope(async || {

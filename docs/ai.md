@@ -1458,6 +1458,9 @@ fn tools(&self) -> Tools<Self> {
 
 If the sub-agent defines a [structured output](#structured-output) type, Laravel serializes its output to JSON automatically before returning it to the parent agent.
 
+> [!NOTE]
+> Sub-agents can't use tools that require [human approval](#tool-approvals). If a sub-agent calls one, the tool doesn't run, and the parent agent is told that the sub-agent's call failed. Register tools that need approval on the parent agent instead.
+
 <a name="dynamic-and-provider-tools"></a>
 ### Dynamic and provider tools
 
