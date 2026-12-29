@@ -760,8 +760,11 @@ impl<M> Builder<M> {
     /// ```
     pub fn similar_to(self, column: impl IntoColumn, embedding: impl IntoVector, min_similarity: f64) -> Self {
         let distance = column.into_column().cosine_distance(embedding);
-        self.filter(distance.clone().le(1.0 - min_similarity))
-            .order_by(distance)
+
+        self.filter(distance.clone().le(1.0 - min_similarity)).order_by(Order {
+            nullable: false,
+            ..distance.asc()
+        })
     }
 
     /// Apply `clauses` to this query, such as a reusable scope function.

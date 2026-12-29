@@ -319,8 +319,8 @@ impl Compiler<'_> {
         self.parenthesized(member)
     }
 
-    /// A row without a vector has no distance, so it sorts after every row that has one, in both
-    /// directions. MariaDB sorts NULL first in ascending order, so it orders by `is null` first.
+    /// MariaDB sorts NULL first in ascending order. Skip the `is null` sort when `similar_to`
+    /// already excludes NULL distances so MariaDB can use its vector index.
     ///
     /// A union's ordering sorts the combined rows, which have no table, so a column such as a model's
     /// `"posts"."id"` loses its table there.
@@ -328,7 +328,7 @@ impl Compiler<'_> {
         for (index, order) in orders.iter().enumerate() {
             self.sql.push_str(if index == 0 { " order by " } else { ", " });
             let distance = matches!(order.expr.0, ExprKind::CosineDistance(..));
-            if distance && self.driver == Driver::MariaDb {
+            if distance && order.nullable && self.driver == Driver::MariaDb {
                 self.expr(&order.expr)?;
                 self.sql.push_str(" is null, ");
             }

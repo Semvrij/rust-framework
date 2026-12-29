@@ -2603,6 +2603,45 @@ async fn vectors_run_on_mariadb() -> laravel::Result<()> {
     .await
 }
 
+#[cfg(feature = "database-mysql")]
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_MARIADB_URL pointing to a disposable MariaDB 11.7 or later database"]
+async fn similar_to_uses_the_vector_index_on_mariadb() -> laravel::Result<()> {
+    let connection = connect(&std::env::var("LARAVEL_TEST_MARIADB_URL")?);
+    connection.schema().drop_if_exists("qb_embeddings").await?;
+    connection
+        .schema()
+        .create("qb_embeddings", |table| {
+            table.id();
+            table.vector("embedding", 3).index();
+        })
+        .await?;
+    connection
+        .table("qb_embeddings")
+        .insert([
+            values! { embedding: db::vector([1.0, 0.0, 0.0]) },
+            values! { embedding: db::vector([0.0, 1.0, 0.0]) },
+        ])
+        .await?;
+
+    let query = connection
+        .table("qb_embeddings")
+        .similar_to("embedding", [0.9, 0.1, 0.0], 0.5)
+        .limit(1)
+        .to_sql()?;
+    let mut explain = connection.query(AssertSqlSafe(format!("EXPLAIN {}", query.text())));
+    for binding in query.bindings() {
+        explain = explain.bind(binding.clone());
+    }
+    let plan = explain.select_one().await?.unwrap();
+    connection.schema().drop("qb_embeddings").await?;
+
+    let key: Option<String> = plan.try_get("key")?;
+    assert_eq!(key.as_deref(), Some("qb_embeddings_embedding_vectorindex"));
+
+    Ok(())
+}
+
 #[cfg(feature = "database-postgres")]
 #[tokio::test]
 #[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database with the pgvector extension available"]
