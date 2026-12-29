@@ -214,6 +214,7 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
         None => key,
     };
     let parameter = LitStr::new(&snake, name.span());
+    let has_hooks = options.hooks;
     let hooks = (!options.hooks).then(|| quote!(impl ::laravel::model::Hooks for #name {}));
     let search = match &options.searchable {
         None => None,
@@ -567,6 +568,7 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
                 columns: #fields_meta,
                 created_at: #created_at,
                 updated_at: #updated_at,
+                has_hooks: #has_hooks,
                 keep_ciphertexts: |__laravel_model, __laravel_before| {
                     #(::laravel::crypt::__KeepCiphertext::__keep(
                         &mut __laravel_model.#encrypted,
@@ -1151,7 +1153,7 @@ fn builders(
     );
     let update_doc = format!(
         "An update of a `{name}`, which `update` and `update!` return, with a setter per column. Await it to write \
-         the columns that changed."
+         the columns you set."
     );
     let mass_update_doc = format!(
         "An update of every row that a `{name}` query matches, which the query's `update` and `update!` return, \

@@ -27,8 +27,9 @@
 //! }
 //! ```
 //!
-//! The callback's route is `/auth/{provider}/callback` unless the provider's `*_REDIRECT_URI`
-//! names another URI. In tests, [`fake`] replaces the providers.
+//! The callback route defaults to `/auth/{provider}/callback`. Set `*_REDIRECT_URI` for the
+//! provider or use [`PendingRedirect::redirect_uri`] for one login. In tests, [`fake`] replaces
+//! the providers.
 
 mod drivers;
 mod fake;
@@ -37,10 +38,10 @@ mod providers;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::LazyLock;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use laravel_client::http::provider_request;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -54,11 +55,8 @@ pub use self::fake::{FakeUser, SocialFake, fake};
 use crate::config::social::{Credentials, Social};
 use crate::context::{Context, Internals};
 use crate::http::Redirect;
-use crate::http::client::Client;
 use crate::session::{Session, SessionInternals as _};
 use crate::time::Timestamp;
-
-static CLIENT: LazyLock<Client> = LazyLock::new(Client::for_provider);
 
 /// The parameters social login sets on the authorization URL itself.
 const RESERVED: [&str; 7] = [
@@ -326,25 +324,26 @@ pub fn provider(provider: impl Into<Provider>) -> PendingRedirect {
     PendingRedirect {
         provider: provider.into(),
         client: None,
+        redirect_uri: None,
         scopes: Vec::new(),
         parameters: Vec::new(),
     }
 }
 
-/// A pending login with a provider, with its client, scopes, and parameters. [`provider`]
-/// returns one.
+/// A pending login with a provider, returned by [`provider`].
 #[derive(Debug, Clone)]
 #[must_use = "a pending redirect does nothing until `redirect()` or `user()` runs it"]
 pub struct PendingRedirect {
     provider: Provider,
     client: Option<Credentials>,
+    redirect_uri: Option<String>,
     scopes: Vec<String>,
     parameters: Vec<(String, String)>,
 }
 
 impl PendingRedirect {
     /// Logs in with this OAuth client instead of the one configured for the provider. Its
-    /// `redirect` is the callback URL, or `/auth/{provider}/callback` when it's `None`.
+    /// `redirect` sets the default callback URL for this login.
     ///
     /// Use it when each login chooses its client, such as a client that each tenant stores in
     /// the database. Pass the same client to the callback's [`user`](Self::user), which needs the
@@ -370,6 +369,13 @@ impl PendingRedirect {
     /// ```
     pub fn client(mut self, client: Credentials) -> Self {
         self.client = Some(client);
+        self
+    }
+
+    /// Overrides the client's callback URL for this login. A path is relative to the application's
+    /// URL. The callback uses the URL saved in the session.
+    pub fn redirect_uri(mut self, uri: impl Into<String>) -> Self {
+        self.redirect_uri = Some(uri.into());
         self
     }
 
@@ -427,7 +433,10 @@ impl PendingRedirect {
         let login = PendingLogin {
             state: crate::str::random(40),
             verifier: crate::str::random(64),
-            callback_url: callback_url(&self.provider, credentials),
+            callback_url: match self.redirect_uri.as_ref().or(credentials.redirect.as_ref()) {
+                Some(uri) => crate::url::to(uri),
+                None => crate::url::to(&format!("/auth/{}/callback", self.provider)),
+            },
         };
         let url = self.authorize_url(registration, credentials, &login)?;
 
@@ -602,7 +611,7 @@ async fn exchange(
     login: &PendingLogin,
     code: &str,
 ) -> Result<TokenResponse, Error> {
-    let response = CLIENT
+    let response = provider_request()
         .post(driver.token_url())
         .accept_json()
         .form([
@@ -631,9 +640,8 @@ async fn exchange(
     }
     if !response.successful() {
         return Err(Error::Provider(format!(
-            "{label} refused the token exchange with HTTP {}: {}",
-            response.status().as_u16(),
-            response.text()
+            "{label} refused the token exchange with HTTP {}",
+            response.status().as_u16()
         )));
     }
 
@@ -647,8 +655,28 @@ struct TokenResponse {
     access_token: String,
     refresh_token: Option<String>,
     expires_in: Option<i64>,
-    scope: Option<String>,
+    #[serde(default, deserialize_with = "granted_scopes")]
+    scope: Vec<String>,
     id_token: Option<String>,
+}
+
+fn granted_scopes<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Scopes {
+        String(String),
+        Array(Vec<String>),
+    }
+
+    Ok(match Option::<Scopes>::deserialize(deserializer)? {
+        Some(Scopes::String(scopes)) => scopes
+            .split([' ', ','])
+            .filter(|scope| !scope.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        Some(Scopes::Array(scopes)) => scopes,
+        None => Vec::new(),
+    })
 }
 
 impl TokenResponse {
@@ -664,14 +692,7 @@ impl TokenResponse {
             access: self.access_token,
             refresh: self.refresh_token,
             expires_at,
-            scopes: self
-                .scope
-                .as_deref()
-                .unwrap_or_default()
-                .split([' ', ','])
-                .filter(|scope| !scope.is_empty())
-                .map(str::to_owned)
-                .collect(),
+            scopes: self.scope,
         }
     }
 }
@@ -686,12 +707,4 @@ struct PendingLogin {
 
 fn session_key(provider: &Provider) -> String {
     format!("social.{provider}")
-}
-
-#[track_caller]
-fn callback_url(provider: &Provider, credentials: &Credentials) -> String {
-    match &credentials.redirect {
-        Some(redirect) => crate::url::to(redirect),
-        None => crate::url::to(&format!("/auth/{provider}/callback")),
-    }
 }

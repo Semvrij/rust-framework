@@ -12,7 +12,7 @@ use serde_json::{Map, Value, json};
 
 use crate::config::Config;
 use crate::config::cloud::ErrorMonitoring;
-use crate::context::{Context, Internals as _, RequestState};
+use crate::context::{Context, Internals as _, RequestPayload, RequestState};
 use crate::error::{Error, Frame};
 use crate::foundation::cloud::Socket;
 
@@ -157,7 +157,9 @@ impl CloudReporter {
                 }
             }
         }
-        event["user_id"] = Value::Null;
+        event["user_id"] = context
+            .and_then(|context| context.values().hidden.get(USER_ID).cloned())
+            .into();
         event["handled"] = error.is_handled().into();
         event["type"] = error.type_name().into();
         // Only the error's own message, without the messages of its causes.
@@ -183,6 +185,10 @@ impl CloudReporter {
                 "domain": route.domain,
                 "action": route.handler,
             });
+        }
+        if let Some(RequestPayload { input, files }) = request.reported_payload() {
+            context["payload"] = input;
+            context["files"] = files;
         }
 
         context
@@ -239,6 +245,19 @@ impl CloudReporter {
         value["in_app"] = frame.in_app.into();
 
         value
+    }
+}
+
+/// A hidden context value, so jobs inherit it from the request that dispatched them.
+const USER_ID: &str = "laravel_cloud_user_id";
+
+/// Logging out doesn't remove the ID, so later errors in the same request still show the user.
+pub fn remember_user(id: impl FnOnce() -> Option<String>) {
+    if let Some(context) = Context::current()
+        && context.config().cloud.error_monitoring.is_some()
+        && let Some(id) = id()
+    {
+        context.change_values(|values| values.hidden.insert(USER_ID.to_owned(), id.into()));
     }
 }
 

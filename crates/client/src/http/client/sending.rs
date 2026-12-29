@@ -22,6 +22,7 @@ pub(super) struct Prepared {
     pub(super) timeout: Duration,
     pub(super) total_timeout: Duration,
     pub(super) streaming: bool,
+    pub(super) provider: bool,
     pub(super) ensure_successful: bool,
     pub(super) redact_url: bool,
     pub(super) retry: Option<Retry>,

@@ -17,7 +17,7 @@ use super::input::{self, InputObject, InputValue, PASSWORD_FIELDS, Transforms};
 use super::upload;
 use crate::config::Config;
 use crate::config::config_of;
-use crate::context::{Internals, LazyOrigin};
+use crate::context::{Internals, LazyOrigin, RequestPayload};
 use crate::crypt::Encrypter;
 use crate::error::{Error, Result};
 use crate::http::middleware::{TrustedClient, limits};
@@ -304,16 +304,26 @@ impl Request {
         self.publish_form_input();
     }
 
-    /// Publish lazy accessors for `_form` and flashable old input so the body is only converted
-    /// to `serde_json::Map` when validation actually fails and flashes input.
+    /// Publish lazy accessors for `_form`, flashable old input, and the payload of error reports, so
+    /// the body is only converted to JSON when validation fails and flashes input, or an error is
+    /// reported.
     fn publish_form_input(&self) {
-        let Some(input) = &self.input else { return };
+        if self.input.is_none() && !self.has_json_body() {
+            return;
+        }
         let Some(context) = crate::context::Context::current() else {
             return;
         };
         let Some(request) = context.request() else {
             return;
         };
+        if let Some(monitoring) = &context.config().cloud.error_monitoring
+            && monitoring.capture_request_payload
+        {
+            request.set_reported_payload(self.payload(monitoring.redact_request_payload_fields.clone()));
+        }
+
+        let Some(input) = &self.input else { return };
         let passwords = self.passwords.lock().unwrap_or_else(PoisonError::into_inner).clone();
 
         let for_form = Arc::clone(input);
@@ -326,6 +336,67 @@ impl Request {
             move || top_level_body_string(&for_form, form_body.as_ref(), "_form", form_transforms.as_ref()),
             move || form_input_from_object(body_object(&for_map, loaded.as_ref(), transforms.as_ref()), &passwords),
         );
+    }
+
+    /// Builds the payload of error reports, with `fields` and the known passwords redacted.
+    ///
+    /// It never runs the application's input transforms, since they could wait for a lock that the
+    /// code reporting the error holds. Until something else runs them, the payload is the input
+    /// without their changes.
+    fn payload(&self, fields: Vec<String>) -> impl Fn() -> Option<RequestPayload> + Send + Sync + 'static {
+        let input = self.input.clone();
+        let loaded = self.loaded.clone();
+        let transforms = Transforms::of(&self.parts.extensions).map(Transforms::built_in);
+        let passwords = self.passwords.lock().unwrap_or_else(PoisonError::into_inner).clone();
+
+        move || {
+            // JSON sent as a form parses into one field whose name is the whole body, and only
+            // values are redacted...
+            if let Some(Loaded::Bytes {
+                bytes,
+                kind: BodyKind::Form,
+                ..
+            }) = &loaded
+                && matches!(bytes.trim_ascii_start().first(), Some(b'{' | b'[' | b'"'))
+            {
+                return None;
+            }
+
+            let mut value = match (input.as_ref().and_then(|input| input.get()), &loaded) {
+                (Some(object), _) => InputValue::object(object.clone()),
+                (None, Some(Loaded::Bytes { bytes, kind, .. })) => {
+                    let mut value = if *kind == BodyKind::Form {
+                        InputValue::object(input::parse_form_body(bytes))
+                    } else {
+                        parse_json_body(bytes, None).ok()?
+                    };
+                    if let Some(transforms) = &transforms {
+                        transforms.apply_value(&mut value);
+                    }
+                    value
+                }
+                _ => return None,
+            };
+            // A single value has no field name to redact it by...
+            if !value.is_object() && !value.is_array() {
+                return None;
+            }
+            // Redact first, since the conversion to JSON leaves out files and large values, which
+            // moves the list items that password paths point to...
+            input::redact(&mut value, &fields, &passwords);
+
+            let files = input::describe_files(&value).unwrap_or_else(|| Value::Object(Map::new()));
+            let mut bounded = input::to_bounded_json_map(
+                &InputObject::from_iter([("payload".to_owned(), value)]),
+                input::MAX_OLD_INPUT_BYTES,
+                input::MAX_OLD_INPUT_UNITS,
+            );
+
+            Some(RequestPayload {
+                input: bounded.remove("payload").unwrap_or_else(|| Value::Object(Map::new())),
+                files,
+            })
+        }
     }
 
     /// The input without uploaded files or the [`Password`](crate::hash::Password) fields that
@@ -374,6 +445,10 @@ impl Request {
 
     pub(crate) fn body_kind(&self) -> BodyKind {
         BodyKind::of(&self.parts.headers)
+    }
+
+    fn has_json_body(&self) -> bool {
+        matches!(&self.loaded, Some(Loaded::Bytes { bytes, kind: BodyKind::Json, .. }) if !bytes.is_empty())
     }
 
     pub(crate) fn has_unread_multipart(&self) -> bool {
@@ -528,9 +603,7 @@ impl Request {
             .get_or_insert_default::<Transforms>()
             .push(transform);
 
-        if self.input.is_some() {
-            self.publish_form_input();
-        }
+        self.publish_form_input();
     }
 
     /// The request method.

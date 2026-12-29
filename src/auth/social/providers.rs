@@ -1,8 +1,9 @@
+use laravel_client::http::provider_request;
 use serde::Deserialize;
 use serde_json::Value;
 
 use super::drivers::{email, id, string};
-use super::{CLIENT, Driver, Email, Error, Profile, Tokens};
+use super::{Driver, Email, Error, Profile, Tokens};
 use crate::config::Config;
 use crate::http::client::PendingRequest;
 
@@ -128,7 +129,7 @@ impl GitHub {
     }
 
     fn get(&self, tokens: &Tokens<'_>, path: &str) -> PendingRequest {
-        CLIENT
+        provider_request()
             .get(format!("{}{path}", self.api))
             .token(tokens.access_token())
             .accept("application/vnd.github+json")

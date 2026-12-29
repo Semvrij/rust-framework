@@ -22,7 +22,7 @@ pub fn plural_forms(locale: &str) -> Option<Vec<&'static str>> {
 }
 
 /// A text's translation into one language.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) enum Line {
     Text(String),
     Plural {

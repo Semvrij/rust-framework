@@ -1316,9 +1316,9 @@ impl Expr {
     /// Order by this expression in the given direction, such as one parsed from a request.
     pub fn order(self, direction: Direction) -> Order {
         Order {
+            nullable: matches!(self.0, ExprKind::CosineDistance(..)),
             expr: self,
             direction,
-            nullable: false,
         }
     }
 }
@@ -2125,7 +2125,7 @@ impl FromStr for Direction {
 pub struct Order {
     pub(crate) expr: Expr,
     pub(crate) direction: Direction,
-    /// Whether the ordered model column's type can hold NULL, which a cursor can't place.
+    /// Whether a model column or cosine distance can be NULL in the result.
     pub(crate) nullable: bool,
 }
 

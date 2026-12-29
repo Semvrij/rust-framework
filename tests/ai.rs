@@ -807,6 +807,39 @@ impl Agent for RefundAgent {
 }
 
 #[tokio::test]
+async fn a_sub_agent_that_needs_approval_fails_the_parents_call() -> Result<()> {
+    test_app()
+        .scope(async || {
+            let refunded = Arc::new(Mutex::new(Vec::new()));
+            let billing = ai::tools::agent("billing", "Handle refunds.", {
+                let refunded = Arc::clone(&refunded);
+                move || RefundAgent {
+                    threshold_cents: 0,
+                    refunded: Arc::clone(&refunded),
+                }
+            });
+            let _fake = ai::fake()
+                .script::<SupportAgent>([
+                    Reply::call("billing", json!({ "prompt": "Refund order 42" })),
+                    Reply::text("I couldn't refund that order."),
+                ])
+                .script::<RefundAgent>([Reply::call(
+                    "issue_refund",
+                    json!({ "order_id": 42, "amount_cents": 12_000 }),
+                )]);
+
+            let response = SupportAgent::default().prompt("Refund order 42").tool(billing).await?;
+
+            assert!(!response.is_awaiting_approval());
+            assert!(response.steps[0].tool_results[0].failed);
+            assert_eq!(response.output, "I couldn't refund that order.");
+            assert!(refunded.lock().unwrap().is_empty());
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
 async fn tool_approvals_pause_edit_reject_and_mismatch() {
     let app = test_app();
     app.scope(async || {
@@ -2319,41 +2352,59 @@ async fn openai_responses_wire_adapter_and_provider_failover() {
 
 #[tokio::test]
 async fn openai_refusals_keep_their_text_and_skip_structured_output_repair() {
+    let url = "https://api.openai.test/v1";
     let reply = json!({
         "status": "completed",
         "output": [{"type": "message", "content": [{"type": "refusal", "refusal": "I can't help."}]}],
     });
-    let events = [
+    let events = vec![
         json!({"type": "response.refusal.delta", "delta": "I can't"}),
         json!({"type": "response.refusal.delta", "delta": " help."}),
         json!({"type": "response.refusal.done", "refusal": "I can't help."}),
         json!({"type": "response.completed", "response": reply}),
     ];
+    let chat_reply = json!({
+        "choices": [{"message": {"content": null, "refusal": "I can't help."}, "finish_reason": "stop"}],
+    });
+    let chat_events = vec![
+        json!({"choices": [{"delta": {"refusal": "I can't"}}]}),
+        json!({"choices": [{"delta": {"refusal": " help."}}]}),
+        json!({"choices": [{"delta": {}, "finish_reason": "stop"}]}),
+    ];
+
+    let openai = ProviderTarget::from(OpenAi::with_api_key("key").base_url(url));
+    let chat = OpenAiCompatible::new(url).default_model("llama-3.3").into();
 
     test_app()
         .scope(async || {
-            let http = client::fake()
-                .with(
-                    "https://api.openai.test/v1/responses",
-                    client::sequence()
-                        .push(reply.clone())
-                        .push(events.map(|event| format!("data: {event}\n\n")).concat())
-                        .when_empty(reply),
-                )
-                .prevent_stray_requests();
-            let provider = OpenAi::with_api_key("key").base_url("https://api.openai.test/v1");
-            let prompt = || ai::prompt("Classify this ticket").provider(provider.clone());
+            for (provider, reply, events, raw_reason) in [
+                (openai, reply, events, "completed"),
+                (chat, chat_reply, chat_events, "stop"),
+            ] {
+                let sse: Vec<String> = events.iter().map(|event| format!("data: {event}\n\n")).collect();
+                let http = client::fake()
+                    .with(
+                        "https://api.openai.test/v1/*",
+                        client::sequence()
+                            .push(reply.clone())
+                            .push(sse.concat())
+                            .when_empty(reply),
+                    )
+                    .prevent_stray_requests();
+                let prompt = || ai::prompt("Classify this ticket").provider(provider.clone());
 
-            for response in [prompt().await.unwrap(), prompt().stream().finish().await.unwrap()] {
-                assert_eq!(response.text, "I can't help.");
-                assert_eq!(response.finish_reason, ai::FinishReason::ContentFilter);
+                for response in [prompt().await.unwrap(), prompt().stream().finish().await.unwrap()] {
+                    assert_eq!(response.text, "I can't help.");
+                    assert_eq!(response.finish_reason, ai::FinishReason::ContentFilter);
+                    assert_eq!(response.steps[0].raw_finish_reason.as_deref(), Some(raw_reason));
+                }
+
+                let error = prompt().output::<TicketTriage>().await.unwrap_err();
+                let invalid = error.downcast_ref::<ai::InvalidOutput>().unwrap();
+                assert!(invalid.reason.contains("refused"));
+                assert!(invalid.reason.contains("I can't help."));
+                http.assert_sent_count(3);
             }
-
-            let error = prompt().output::<TicketTriage>().await.unwrap_err();
-            let invalid = error.downcast_ref::<ai::InvalidOutput>().unwrap();
-            assert!(invalid.reason.contains("refused"));
-            assert!(invalid.reason.contains("I can't help."));
-            http.assert_sent_count(3);
         })
         .await;
 }
@@ -7790,11 +7841,6 @@ async fn audio_generation_openai_gemini_eleven_failover_and_storage() {
             .with("https://eleven.test/v1/text-to-speech/*", |req: &client::Request| {
                 assert_eq!(req.header("xi-api-key"), Some("test-eleven-key"));
                 assert!(
-                    req.url().contains("/text-to-speech/XrExE9yKIg1WjnnlVkGX"),
-                    "unexpected URL: {}",
-                    req.url()
-                );
-                assert!(
                     req.url().contains("output_format=mp3_44100_128"),
                     "expected output_format query param, got: {}",
                     req.url()
@@ -7852,6 +7898,34 @@ async fn audio_generation_openai_gemini_eleven_failover_and_storage() {
         events_fake.assert_dispatched_times::<ai::events::AudioGenerated>(3);
     })
     .await;
+}
+
+#[tokio::test]
+async fn elevenlabs_voices() {
+    test_app()
+        .scope(async || {
+            let http = client::fake()
+                .with(
+                    "https://eleven.test/v1/text-to-speech/*",
+                    client::response().body("audio"),
+                )
+                .prevent_stray_requests();
+            let provider = laravel::config::ai::ElevenLabs::with_api_key("key").base_url("https://eleven.test/v1");
+
+            for (speech, voice_id) in [
+                (ai::audio("Hello"), "QtY3JBOUKEB5xzrRfOKc"),
+                (ai::audio("Hello").female(), "QtY3JBOUKEB5xzrRfOKc"),
+                (ai::audio("Hello").male(), "fnYMz3F5gMEDGMWcH1ex"),
+                (ai::audio("Hello").voice("my-voice"), "my-voice"),
+            ] {
+                speech.provider(provider.clone()).await.unwrap();
+                assert_eq!(
+                    http.recorded().last().unwrap().0.url(),
+                    format!("https://eleven.test/v1/text-to-speech/{voice_id}")
+                );
+            }
+        })
+        .await;
 }
 
 #[tokio::test]
@@ -8777,7 +8851,7 @@ async fn media_live_elevenlabs_audio_and_transcription() {
         // 1. TTS -> female voice (default) with query + body provider options
         let speech = "Hello from Laravel for Rust on ElevenLabs."
             .to_audio()
-            .female()
+            .voice(std::env::var("ELEVENLABS_TEST_VOICE_ID").map_or(ai::Voice::Female, ai::Voice::Custom))
             .provider("eleven")
             .provider_option("eleven", "output_format", json!("mp3_44100_128"))
             .provider_option(
@@ -8797,7 +8871,7 @@ async fn media_live_elevenlabs_audio_and_transcription() {
         // 2. TTS -> male voice
         let male_speech = "Testing male voice synthesis."
             .to_audio()
-            .male()
+            .voice(std::env::var("ELEVENLABS_TEST_MALE_VOICE_ID").map_or(ai::Voice::Male, ai::Voice::Custom))
             .provider("eleven")
             .await
             .expect("ElevenLabs male TTS failed");
@@ -9260,6 +9334,73 @@ fn config_reports_which_modalities_each_provider_supports() {
     assert_eq!(supported("media"), [Text, Image, Audio, Transcription]);
     assert_eq!(supported("mixed"), [Text]);
     assert_eq!(supported("missing"), []);
+}
+
+#[cfg(feature = "database-sqlite")]
+#[tokio::test]
+async fn a_disconnect_keeps_finished_tools_and_answers_interrupted_calls() -> Result<()> {
+    use laravel::db;
+
+    mod tables {
+        laravel::ai::tables!();
+    }
+
+    let app = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([("DATABASE_URL", "sqlite::memory:"), ("DB_MAX_CONNECTIONS", "1")])
+        .create();
+
+    app.scope(async || {
+        db::transaction(async |tx| tables::migrate(tx).await).await?;
+        let _fake = ai::fake().script::<AnonymousAgent>([Reply::calls(vec![
+            ("slow".into(), json!({})),
+            ("ping".into(), json!({})),
+        ])]);
+        let slow = Tool::dynamic("slow", "Wait.", json!({ "type": "object" }), |_, _| {
+            std::future::pending()
+        });
+        let mut stream = ai::prompt("Check both services")
+            .for_user(("users", 1))
+            .tool(slow)
+            .tool(ping_tool())
+            .tool_call_concurrency(2)
+            .stream();
+        let messages = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while let Some(event) = stream.next().await {
+                if let Event::ToolResult { result, .. } = event.unwrap() {
+                    assert_eq!(result.name, "ping");
+                    break;
+                }
+            }
+            drop(stream);
+
+            loop {
+                let rows: Vec<String> = db::table("agent_conversation_messages")
+                    .order_by("id")
+                    .pluck("payload")
+                    .await
+                    .unwrap();
+                if rows.len() == 3 {
+                    break rows;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the tool step was not saved");
+        let assistant: Message = serde_json::from_str(&messages[1]).unwrap();
+        let tools: Message = serde_json::from_str(&messages[2]).unwrap();
+        let calls: Vec<_> = assistant.tool_calls().collect();
+        let results: Vec<_> = tools.tool_results_iter().collect();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].id, calls[0].id);
+        assert!(results[0].failed);
+        assert_eq!(results[1].id, calls[1].id);
+        assert_eq!(results[1].output.as_text(), "pong");
+        Ok(())
+    })
+    .await
 }
 
 #[tokio::test]

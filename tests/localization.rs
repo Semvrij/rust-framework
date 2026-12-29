@@ -746,6 +746,35 @@ async fn an_email_is_in_the_locale_its_recipients_prefer_with_a_translated_subje
         .await;
 }
 
+#[tokio::test]
+async fn edited_translations_are_read_again_only_in_debug_mode() {
+    let root = root("reload", &[("lang/es.json", r#"{"Dashboard": "Tablero"}"#)]);
+    let app = |debug| {
+        configure(&root)
+            .with_config(move |config, _| {
+                config.app.debug = debug;
+                config.app.locale = "es".into();
+            })
+            .with_routing(|routing, _| {
+                routing.routes(|route: &mut Router| {
+                    route.get("/title", async || lang::get!("Dashboard"));
+                });
+            })
+            .create()
+    };
+    let debug = app(true);
+    let production = app(false);
+
+    assert_eq!(debug.get("/title").await.text(), "Tablero");
+    root.write("lang/es.json", r#"{"Dashboard": "Panel de control"}"#);
+    assert_eq!(debug.get("/title").await.text(), "Panel de control");
+    root.write("lang/es.json", r#"{"Dashboard": "Pan"#);
+    assert_eq!(debug.get("/title").await.text(), "Panel de control");
+    root.write("lang/es.json", r#"{"Dashboard": "Panel"}"#);
+    assert_eq!(debug.get("/title").await.text(), "Panel");
+    assert_eq!(production.get("/title").await.text(), "Tablero");
+}
+
 #[test]
 fn an_invalid_translation_stops_the_application() {
     for (json, problem) in [

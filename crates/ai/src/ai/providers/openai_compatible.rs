@@ -486,7 +486,7 @@ struct ChatStreamState {
     text: String,
     reasoning: String,
     raw_usage: Value,
-    finish_reason: FinishReason,
+    refused: bool,
     raw_finish_reason: Option<String>,
     text_started: bool,
     reasoning_started: bool,
@@ -503,7 +503,7 @@ impl ChatStreamState {
             text: String::new(),
             reasoning: String::new(),
             raw_usage: Value::Null,
-            finish_reason: FinishReason::Stop,
+            refused: false,
             raw_finish_reason: None,
             text_started: false,
             reasoning_started: false,
@@ -551,9 +551,10 @@ impl ChatStreamState {
                 }));
             }
 
-            if let Some(piece) = content_text(delta)
-                && !piece.is_empty()
-            {
+            let (piece, refused) = content_text(delta);
+            self.refused |= refused;
+
+            if !piece.is_empty() {
                 if self.reasoning_started {
                     self.reasoning_started = false;
                     out.push(Ok(StepEvent::ReasoningEnd {
@@ -582,7 +583,6 @@ impl ChatStreamState {
             && !reason.is_empty()
         {
             self.raw_finish_reason = Some(reason.to_owned());
-            self.finish_reason = map_chat_finish(reason);
         }
         Ok(())
     }
@@ -673,15 +673,16 @@ impl ChatStreamState {
             out.push(Ok(StepEvent::ToolCall(call)));
         }
 
-        if !tool_calls.is_empty() && self.finish_reason == FinishReason::Stop {
-            self.finish_reason = FinishReason::ToolCalls;
-        }
+        let finish_reason = match self.raw_finish_reason.as_deref() {
+            None | Some("stop") if !tool_calls.is_empty() => FinishReason::ToolCalls,
+            reason => map_chat_finish(reason, self.refused),
+        };
 
         out.push(Ok(StepEvent::Finish(StepResponse {
             text: std::mem::take(&mut self.text),
             reasoning: std::mem::take(&mut self.reasoning),
             tool_calls,
-            finish_reason: self.finish_reason,
+            finish_reason,
             raw_finish_reason: self.raw_finish_reason.take(),
             usage: parse_chat_usage(&self.raw_usage),
             raw_usage: self.raw_usage.take(),
@@ -698,7 +699,7 @@ impl ChatStreamState {
 fn parse_response(provider: &str, fallback_model: &str, payload: &Value) -> StepResponse {
     let choice = payload.pointer("/choices/0").unwrap_or(&Value::Null);
     let message = choice.get("message").unwrap_or(&Value::Null);
-    let text = content_text(message).unwrap_or_default();
+    let (text, refused) = content_text(message);
     let reasoning = message
         .get("reasoning_content")
         .or_else(|| message.get("reasoning"))
@@ -731,14 +732,10 @@ fn parse_response(provider: &str, fallback_model: &str, payload: &Value) -> Step
     }
 
     let raw_finish_reason = choice.get("finish_reason").and_then(Value::as_str).map(str::to_owned);
-    let finish_reason = raw_finish_reason
-        .as_deref()
-        .map(map_chat_finish)
-        .unwrap_or(if tool_calls.is_empty() {
-            FinishReason::Stop
-        } else {
-            FinishReason::ToolCalls
-        });
+    let finish_reason = match raw_finish_reason.as_deref() {
+        None if !tool_calls.is_empty() => FinishReason::ToolCalls,
+        reason => map_chat_finish(reason, refused),
+    };
 
     StepResponse {
         text,
@@ -761,13 +758,22 @@ fn parse_response(provider: &str, fallback_model: &str, payload: &Value) -> Step
     }
 }
 
-/// Reads `content` as text. Some endpoints, such as Cloudflare Workers AI, send numeric text as a JSON number.
-fn content_text(message: &Value) -> Option<String> {
-    match message.get("content")? {
-        Value::String(text) => Some(text.clone()),
-        Value::Number(number) => Some(number.to_string()),
-        _ => None,
+/// Returns the reply text and whether the model refused the request.
+fn content_text(message: &Value) -> (String, bool) {
+    if let Some(refusal) = message.get("refusal").and_then(Value::as_str)
+        && !refusal.is_empty()
+    {
+        return (refusal.to_owned(), true);
     }
+
+    // Some endpoints, such as Cloudflare Workers AI, send numeric text as a JSON number...
+    let text = match message.get("content") {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Number(number)) => number.to_string(),
+        _ => String::new(),
+    };
+
+    (text, false)
 }
 
 fn encode_messages(provider: &str, messages: &[Message]) -> Result<Vec<Value>> {
@@ -928,12 +934,13 @@ fn parse_chat_usage(raw: &Value) -> Usage {
     }
 }
 
-fn map_chat_finish(reason: &str) -> FinishReason {
+fn map_chat_finish(reason: Option<&str>, refused: bool) -> FinishReason {
     match reason {
-        "stop" => FinishReason::Stop,
-        "tool_calls" | "function_call" => FinishReason::ToolCalls,
-        "length" => FinishReason::Length,
-        "content_filter" => FinishReason::ContentFilter,
+        Some("tool_calls" | "function_call") => FinishReason::ToolCalls,
+        Some("length") => FinishReason::Length,
+        Some("content_filter") => FinishReason::ContentFilter,
+        _ if refused => FinishReason::ContentFilter,
+        None | Some("stop") => FinishReason::Stop,
         _ => FinishReason::Unknown,
     }
 }

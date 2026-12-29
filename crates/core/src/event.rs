@@ -44,9 +44,19 @@ impl Failure {
 
 /// The dispatcher's entry point for events from lower crates.
 #[derive(Debug, Clone, Copy)]
-pub struct Dispatch(
-    pub fn(TypeId, &'static str, Payload, Failure, &'static Location<'static>) -> BoxFuture<'static, Result<()>>,
-);
+pub struct Dispatch {
+    pub dispatch:
+        fn(TypeId, &'static str, Payload, Failure, &'static Location<'static>) -> BoxFuture<'static, Result<()>>,
+    pub is_observed: fn(TypeId) -> bool,
+}
+
+/// Whether the current application has listeners or an active fake recording `E`.
+pub fn is_observed<E: Send + Sync + 'static>() -> bool {
+    let Some(context) = Context::current() else {
+        return false;
+    };
+    (context.part::<Dispatch>().is_observed)(TypeId::of::<E>())
+}
 
 /// Dispatch an event to the application's listeners, as `laravel::event::dispatch` does.
 ///
@@ -80,7 +90,7 @@ fn dispatch_with<E: Send + Sync + 'static>(
     async move {
         let dispatch = Context::expect_for("laravel::event::dispatch()", caller)
             .part::<Dispatch>()
-            .0;
+            .dispatch;
 
         dispatch(TypeId::of::<E>(), type_name::<E>(), Arc::new(event), failure, caller).await
     }

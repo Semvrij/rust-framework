@@ -186,6 +186,8 @@ pub struct Meta<M: Model> {
     pub created_at: Option<Stamp<M>>,
     /// The column that holds when the row last changed, if the model has one.
     pub updated_at: Option<Stamp<M>>,
+    /// Whether the model is declared `#[model(hooks)]` and implements [`Hooks`].
+    pub has_hooks: bool,
     /// Restores the previous ciphertext of each [`Encrypted`](crate::crypt::Encrypted) column
     /// whose update set the same value it already encrypted.
     pub keep_ciphertexts: fn(&mut M, &M),
