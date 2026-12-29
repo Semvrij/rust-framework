@@ -698,6 +698,30 @@ async fn without_an_api_an_app_must_name_the_route_it_wants() -> laravel::Result
 }
 
 #[tokio::test]
+async fn a_request_to_another_origin_is_logged_once() {
+    let app = configure().create();
+    let (lines, _guard) = support::Lines::capture();
+    let warnings = || {
+        let about_origin = |line: &&Value| {
+            line["fields"]["message"]
+                .as_str()
+                .is_some_and(|message| message.starts_with("OAuth's issuer is APP_URL"))
+        };
+
+        lines.json().iter().filter(about_origin).count()
+    };
+
+    app.get("/.well-known/oauth-authorization-server").await.assert_ok();
+    assert_eq!(warnings(), 0);
+    for host in ["one.test", "one.test", "two.test"] {
+        app.get(format!("https://{host}/.well-known/oauth-authorization-server"))
+            .await
+            .assert_ok();
+    }
+    assert_eq!(warnings(), 1);
+}
+
+#[tokio::test]
 async fn a_token_for_a_route_does_not_work_on_another_host() -> laravel::Result<()> {
     let (app, taylor, _) = start(configure().with_routing(|routing, _| {
         routing.routes(|route| {

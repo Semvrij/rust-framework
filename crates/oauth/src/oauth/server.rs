@@ -1,7 +1,7 @@
 //! The application's OAuth server: its scopes, routes, and tokens.
 
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 
 use futures_util::future::BoxFuture;
 use url::Url;
@@ -112,6 +112,7 @@ impl OAuthConfig {
             scopes: self.scopes,
             has_consent_page: self.consent.is_some() || cfg!(feature = "minijinja"),
             settings,
+            origin_warning: Once::new(),
         };
         let consent = self.consent;
         let pages = move |route: &mut Router| {
@@ -232,6 +233,7 @@ pub(super) struct Server {
     pub(super) scopes: Vec<(String, String)>,
     has_consent_page: bool,
     pub(super) settings: Settings,
+    origin_warning: Once,
 }
 
 impl Server {
@@ -311,14 +313,16 @@ impl Server {
     }
 
     /// Clients refuse to log in when the issuer isn't on the origin they called, which is hard to
-    /// tell from their error messages.
+    /// tell from their error messages. Logs it once, since anyone can call these URLs on another host.
     pub(super) fn warn_about_origin(&self) {
         let origin = crate::url::to("/");
         if !self.issuer.starts_with(&origin) {
-            tracing::warn!(
-                "OAuth's issuer is APP_URL ({}), but this request came to {origin}. Set APP_URL, or clients can't log in.",
-                self.issuer
-            );
+            self.origin_warning.call_once(|| {
+                tracing::warn!(
+                    "OAuth's issuer is APP_URL ({}), but this request came to {origin}. Set APP_URL, or clients can't log in.",
+                    self.issuer
+                );
+            });
         }
     }
 }
