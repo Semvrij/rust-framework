@@ -232,11 +232,8 @@ impl<'a, M: Model> IntoFuture for UpdateBuilder<'a, M> {
             let key = key_of(model);
             let mut updated = model.clone();
             let mut set = Vec::new();
-            let track_columns = !arithmetic.is_empty() || M::META.updated_at.is_some();
             for value in values.resolve().await? {
-                if track_columns {
-                    value.columns(&mut set);
-                }
+                value.columns(&mut set);
                 value.apply(&mut updated);
             }
             let updated_at_set = M::META.updated_at.is_some_and(|stamp| set.contains(&stamp.name));
@@ -253,8 +250,57 @@ impl<'a, M: Model> IntoFuture for UpdateBuilder<'a, M> {
             }
             applied.retain(|arithmetic| !set.contains(&arithmetic.column));
 
-            let before = model.__without_relations();
-            let event = write_changes(&mut updated, key, before, applied, updated_at_set, location).await?;
+            let mut written = set;
+            for item in &applied {
+                if !written.contains(&item.column) {
+                    written.push(item.column);
+                }
+            }
+            if written.is_empty() {
+                return Ok(());
+            }
+
+            let has_event = !super::lifecycle::is_muted() && crate::event::is_observed::<Updated<M>>();
+            let needs_stored = M::META.has_hooks || has_event;
+            let query = query_of(&updated).called_at(location);
+            let outer_transaction = query.on.connection()?.observe_transaction();
+
+            let event = if needs_stored {
+                let connection = query.on.connection()?;
+                let fallback = model.__without_relations();
+                let wrote = connection
+                    .transaction(async |_| {
+                        let stored = query
+                            .clone()
+                            .filter(key_is::<M>(key.clone()))
+                            .lock_for_update()
+                            .first()
+                            .await?
+                            .unwrap_or(fallback);
+                        write_with_before(
+                            &mut updated,
+                            key,
+                            stored,
+                            written,
+                            applied,
+                            updated_at_set,
+                            has_event,
+                            location,
+                        )
+                        .await
+                    })
+                    .await?;
+                let Some(event) = wrote else {
+                    return Ok(());
+                };
+                event
+            } else {
+                (M::META.keep_ciphertexts)(&mut updated, model);
+                write_direct(&mut updated, key, written, applied, updated_at_set, location).await?;
+                None
+            };
+
+            updated.__connection_mut().set_synced_in(outer_transaction);
             *model = updated;
             dispatch_updated(event).await
         };
@@ -466,64 +512,139 @@ pub async fn save<M: Model>(
     arithmetic: Vec<Arithmetic>,
     location: &'static Location<'static>,
 ) -> Result<()> {
-    let event = write_changes(model, key, before, arithmetic, false, location).await?;
-    dispatch_updated(event).await
-}
-
-async fn write_changes<M: Model>(
-    model: &mut M,
-    key: M::Key,
-    before: M,
-    arithmetic: Vec<Arithmetic>,
-    updated_at_set: bool,
-    location: &'static Location<'static>,
-) -> Result<Option<Updated<M>>> {
     (M::META.keep_ciphertexts)(model, &before);
-    let changes = Changes::between(before, model.clone());
-    if changes.is_empty() {
-        return Ok(None);
+    let mut written: Vec<&'static str> = M::META
+        .columns
+        .iter()
+        .filter(|field| (field.value)(&before) != (field.value)(model))
+        .map(|field| field.name)
+        .collect();
+    for item in &arithmetic {
+        if !written.contains(&item.column) {
+            written.push(item.column);
+        }
     }
-    model.updating(&changes).await?;
-    if changes.undone_by(model) {
-        return Ok(None);
+    if written.is_empty() {
+        return Ok(());
     }
 
     let query = query_of(model).called_at(location);
-    let stamp = match M::META
-        .updated_at
-        .filter(|stamp| !changes.changed_by(model, stamp.name))
-    {
-        Some(stamp) if updated_at_set => Some((stamp.name, column_value(model, stamp.name))),
-        Some(stamp) => {
-            // The model holds the time the database stores, so it equals its fresh copy...
-            let precision = query.on.connection()?.configuration().time_precision;
-            let now = crate::db::truncate_timestamp(crate::now().timestamp(), precision);
-            (stamp.set)(model, now);
-            Some((stamp.name, Value::Timestamp(Some(now))))
-        }
-        None => None,
-    };
-    let changes = changes.to(model.clone());
-    let mut values = changes.values();
-    if let Some((column, value)) = stamp {
-        values = values.set(column, value);
-    }
-    for arithmetic in arithmetic {
-        let unchanged_by_hook = changes
-            .iter()
-            .any(|change| change.column == arithmetic.column && change.new == arithmetic.value);
-        if unchanged_by_hook {
-            values = values.set(arithmetic.column, arithmetic.expr);
-        }
-    }
     let transaction = query.on.connection()?.observe_transaction();
-    query.filter(key_is::<M>(key)).update_rows(values).await?;
+    let has_event = !super::lifecycle::is_muted() && crate::event::is_observed::<Updated<M>>();
+    let wrote = write_with_before(model, key, before, written, arithmetic, false, has_event, location).await?;
+    let Some(event) = wrote else {
+        return Ok(());
+    };
     model.__connection_mut().set_synced_in(transaction);
+    dispatch_updated(event).await
+}
 
-    Ok(Some(Updated {
+async fn write_direct<M: Model>(
+    model: &mut M,
+    key: M::Key,
+    mut columns: Vec<&'static str>,
+    arithmetic: Vec<Arithmetic>,
+    updated_at_set: bool,
+    location: &'static Location<'static>,
+) -> Result<()> {
+    let query = query_of(model).called_at(location);
+    if let Some(stamp) = M::META.updated_at.filter(|_| !updated_at_set) {
+        let precision = query.on.connection()?.configuration().time_precision;
+        let now = crate::db::truncate_timestamp(crate::now().timestamp(), precision);
+        (stamp.set)(model, now);
+        if !columns.contains(&stamp.name) {
+            columns.push(stamp.name);
+        }
+    }
+
+    let values = build_values(model, &columns, arithmetic);
+    query.filter(key_is::<M>(key)).update_rows(values).await?;
+    Ok(())
+}
+
+/// Writes `columns` (plus any columns changed by `Hooks::updating` and `updated_at`), returning
+/// `None` if `Hooks::updating` undid every change, `Some(None)` if written without an observed
+/// `Updated` event, or `Some(Some(event))` with the event to dispatch after commit.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper shared by UpdateBuilder and save"
+)]
+async fn write_with_before<M: Model>(
+    model: &mut M,
+    key: M::Key,
+    before: M,
+    mut columns: Vec<&'static str>,
+    arithmetic: Vec<Arithmetic>,
+    updated_at_set: bool,
+    has_event: bool,
+    location: &'static Location<'static>,
+) -> Result<Option<Option<Updated<M>>>> {
+    (M::META.keep_ciphertexts)(model, &before);
+    let changes = Changes::between_columns(before, model.clone(), &columns);
+    let had_changes = !changes.is_empty();
+    let pre_hook = M::META.has_hooks.then(|| model.clone());
+    if M::META.has_hooks {
+        model.updating(&changes).await?;
+    }
+
+    let mut hook_changed_updated_at = false;
+    if let Some(pre_hook) = pre_hook {
+        for field in M::META.columns {
+            if (field.value)(&pre_hook) != (field.value)(model) {
+                if !columns.contains(&field.name) {
+                    columns.push(field.name);
+                }
+                if M::META.updated_at.is_some_and(|stamp| stamp.name == field.name) {
+                    hook_changed_updated_at = true;
+                }
+            }
+        }
+        if had_changes && changes.undone_for(model, &columns) {
+            return Ok(None);
+        }
+    }
+
+    let query = query_of(model).called_at(location);
+    if let Some(stamp) = M::META
+        .updated_at
+        .filter(|_| !updated_at_set && !hook_changed_updated_at)
+    {
+        // The model holds the time the database stores, so it equals its fresh copy...
+        let precision = query.on.connection()?.configuration().time_precision;
+        let now = crate::db::truncate_timestamp(crate::now().timestamp(), precision);
+        (stamp.set)(model, now);
+        if !columns.contains(&stamp.name) {
+            columns.push(stamp.name);
+        }
+    }
+
+    let values = build_values(model, &columns, arithmetic);
+    query.filter(key_is::<M>(key)).update_rows(values).await?;
+
+    if !has_event {
+        return Ok(Some(None));
+    }
+
+    let changes = changes.with_after(model.clone(), &columns);
+    Ok(Some(Some(Updated {
         model: model.clone(),
         changes,
-    }))
+    })))
+}
+
+fn build_values<M: Model>(model: &M, columns: &[&'static str], arithmetic: Vec<Arithmetic>) -> Values {
+    let mut values = Values::new();
+    for field in M::META.columns {
+        if columns.contains(&field.name) {
+            values = values.set(field.name, (field.value)(model).into_owned());
+        }
+    }
+    for item in arithmetic {
+        if column_value(model, item.column) == item.value {
+            values = values.set(item.column, item.expr);
+        }
+    }
+    values
 }
 
 async fn dispatch_updated<M: Model>(event: Option<Updated<M>>) -> Result<()> {

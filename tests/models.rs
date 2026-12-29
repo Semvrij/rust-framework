@@ -793,10 +793,46 @@ async fn update_writes_only_the_changed_columns_and_updated_at() -> laravel::Res
         update!(user { ..unchanged }).await?;
         assert_eq!(
             User::find_or_fail(user.id).await?.updated_at,
-            at("2026-11-03T10:00:00Z"),
-            "an update that changes nothing writes nothing"
+            at("2026-11-03T11:00:00Z"),
+            "an update with passed columns always writes them and stamps updated_at"
         );
 
+        // Mutating a field on the struct before calling update! still writes to the database,
+        // without running a locking SELECT when there are no hooks or listeners.
+        user.name = "Mutated Directly".into();
+        let (_, mutated_sql) = statements(async || {
+            update!(user {
+                name: user.name.clone()
+            })
+            .await
+        })
+        .await?;
+        assert_eq!(mutated_sql.len(), 1, "{mutated_sql:?}");
+        assert_eq!(User::find_or_fail(user.id).await?.name, "Mutated Directly");
+
+        // When event::fake() is active on a plain model, Updated still records the stored old value.
+        let events = laravel::event::fake();
+        user.name = "Faked Update".into();
+        update!(user {
+            name: user.name.clone()
+        })
+        .await?;
+        let dispatched = events.dispatched::<laravel::model::Updated<User>>();
+        assert_eq!(dispatched.len(), 1);
+        assert_eq!(dispatched[0].changes.old(User::name), "Mutated Directly");
+        assert_eq!(dispatched[0].changes.new(User::name), "Faked Update");
+        drop(events);
+
+        // An empty update runs no query and leaves updated_at unchanged.
+        app.travel_to(at("2026-11-03T12:00:00Z"));
+        let (_, empty_sql) = statements(async || user.update().await).await?;
+        assert_eq!(empty_sql, Vec::<String>::new());
+        assert_eq!(
+            User::find_or_fail(user.id).await?.updated_at,
+            at("2026-11-03T11:00:00Z")
+        );
+
+        app.travel_to(at("2026-11-03T11:00:00Z"));
         user.update().votes(2).await?;
         update!(user { nickname: None }).await?;
         assert_eq!(User::find_or_fail(user.id).await?, user);
@@ -3201,8 +3237,8 @@ async fn encrypted_columns_move_to_the_current_key_when_set_again() -> laravel::
         assert_eq!(current.decrypt_string(&codes)?, r#"["7f3a"]"#);
         assert!(!Vault::find_or_fail(vault.id).await?.token.uses_previous_key());
 
-        // ...and once it uses the current key, setting the same value writes nothing...
-        let (_, unchanged) = statements(async || {
+        // Setting the same values still executes the passed update and keeps the current ciphertext...
+        let (_, rewritten) = statements(async || {
             update!(vault {
                 token: "ghp_old",
                 codes: vec!["7f3a".to_string()]
@@ -3211,8 +3247,9 @@ async fn encrypted_columns_move_to_the_current_key_when_set_again() -> laravel::
             Ok(())
         })
         .await?;
-        assert_eq!(unchanged, Vec::<String>::new());
+        assert_eq!(rewritten.len(), 1, "{rewritten:?}");
         assert_eq!(db::table("vaults").value::<String>("token").await?.unwrap(), stored);
+        assert_eq!(&*Vault::find_or_fail(vault.id).await?.token, "ghp_old");
 
         let (_, changed) = statements(async || update!(vault { token: "ghp_new" }).await).await?;
         assert_eq!(changed.len(), 1, "{changed:?}");
