@@ -9280,6 +9280,73 @@ fn config_reports_which_modalities_each_provider_supports() {
     assert_eq!(supported("missing"), []);
 }
 
+#[cfg(feature = "database-sqlite")]
+#[tokio::test]
+async fn a_disconnect_keeps_finished_tools_and_answers_interrupted_calls() -> Result<()> {
+    use laravel::db;
+
+    mod tables {
+        laravel::ai::tables!();
+    }
+
+    let app = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([("DATABASE_URL", "sqlite::memory:"), ("DB_MAX_CONNECTIONS", "1")])
+        .create();
+
+    app.scope(async || {
+        db::transaction(async |tx| tables::migrate(tx).await).await?;
+        let _fake = ai::fake().script::<AnonymousAgent>([Reply::calls(vec![
+            ("slow".into(), json!({})),
+            ("ping".into(), json!({})),
+        ])]);
+        let slow = Tool::dynamic("slow", "Wait.", json!({ "type": "object" }), |_, _| {
+            std::future::pending()
+        });
+        let mut stream = ai::prompt("Check both services")
+            .for_user(("users", 1))
+            .tool(slow)
+            .tool(ping_tool())
+            .tool_call_concurrency(2)
+            .stream();
+        let messages = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while let Some(event) = stream.next().await {
+                if let Event::ToolResult { result, .. } = event.unwrap() {
+                    assert_eq!(result.name, "ping");
+                    break;
+                }
+            }
+            drop(stream);
+
+            loop {
+                let rows: Vec<String> = db::table("agent_conversation_messages")
+                    .order_by("id")
+                    .pluck("payload")
+                    .await
+                    .unwrap();
+                if rows.len() == 3 {
+                    break rows;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the tool step was not saved");
+        let assistant: Message = serde_json::from_str(&messages[1]).unwrap();
+        let tools: Message = serde_json::from_str(&messages[2]).unwrap();
+        let calls: Vec<_> = assistant.tool_calls().collect();
+        let results: Vec<_> = tools.tool_results_iter().collect();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].id, calls[0].id);
+        assert!(results[0].failed);
+        assert_eq!(results[1].id, calls[1].id);
+        assert_eq!(results[1].output.as_text(), "pong");
+        Ok(())
+    })
+    .await
+}
+
 #[tokio::test]
 async fn a_step_that_ends_while_its_tools_run_leaves_no_unanswered_calls() {
     use laravel::config::database::ConnectionConfig;
