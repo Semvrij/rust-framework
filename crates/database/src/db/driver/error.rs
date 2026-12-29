@@ -261,7 +261,7 @@ impl ServerError {
 pub(crate) fn classify_postgres(code: &str, message: &str) -> ErrorKind {
     match code {
         "23505" => ErrorKind::UniqueViolation,
-        "23503" => ErrorKind::ForeignKeyViolation,
+        "23503" | "23001" => ErrorKind::ForeignKeyViolation,
         "23514" => ErrorKind::CheckViolation,
         "23502" => ErrorKind::NotNullViolation,
         "40P01" => ErrorKind::Deadlock,
@@ -294,10 +294,11 @@ pub(crate) fn classify_mysql(errno: u16, state: &str, message: &str) -> ErrorKin
 }
 
 #[cfg(feature = "database-sqlite")]
-pub(crate) fn classify_sqlite(extended_code: i32) -> ErrorKind {
+pub(crate) fn classify_sqlite(extended_code: i32, message: &str) -> ErrorKind {
     match extended_code {
         1555 | 2067 | 2579 => ErrorKind::UniqueViolation,
         787 => ErrorKind::ForeignKeyViolation,
+        1811 if message == "FOREIGN KEY constraint failed" => ErrorKind::ForeignKeyViolation,
         275 => ErrorKind::CheckViolation,
         1299 => ErrorKind::NotNullViolation,
         code if (code & 0xff) == 5 => ErrorKind::Busy,

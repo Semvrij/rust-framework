@@ -544,6 +544,52 @@ async fn a_null_expression_at_a_json_path_keeps_the_document(app: Application) -
     .await
 }
 
+async fn restricted_deletes_and_updates_are_foreign_key_violations(app: Application) -> laravel::Result<()> {
+    app.scope(async || {
+        let connection = db::default_connection()?;
+        connection
+            .schema()
+            .create("categories", |table| {
+                table.id();
+                table
+                    .foreign_id("parent_id")
+                    .nullable()
+                    .references("categories")
+                    .restrict_on_delete()
+                    .restrict_on_update();
+            })
+            .await?;
+        db::query!("INSERT INTO categories (id, parent_id) VALUES (1, NULL), (2, 1)")
+            .insert()
+            .await?;
+
+        for sql in [
+            "DELETE FROM categories WHERE id = 1",
+            "UPDATE categories SET id = 3 WHERE id = 1",
+        ] {
+            let error = connection.query(sql).statement().await.unwrap_err();
+            assert!(db::is_foreign_key_violation(&error), "{error:?}");
+        }
+
+        if connection.driver() == db::Driver::Sqlite {
+            db::query!(
+                "CREATE TRIGGER protect_categories BEFORE DELETE ON categories
+                 BEGIN SELECT RAISE(ABORT, 'locked'); END"
+            )
+            .statement()
+            .await?;
+            let error = db::query!("DELETE FROM categories WHERE id = 2")
+                .delete()
+                .await
+                .unwrap_err();
+            assert!(!db::is_foreign_key_violation(&error));
+        }
+
+        Ok(())
+    })
+    .await
+}
+
 on_each_database! {
     a_locked_aggregate_keeps_the_lock_on_derived_queries => "laravel_writes_locked_aggregate",
     upserts_read_the_tables_alias => "laravel_writes_upsert_alias",
@@ -554,4 +600,5 @@ on_each_database! {
     an_update_reads_the_rows_of_another_source => "laravel_writes_update_from",
     a_locked_aggregate_locks_the_rows_it_reads => "laravel_writes_locked_aggregate_rows",
     a_null_expression_at_a_json_path_keeps_the_document => "laravel_writes_json_null",
+    restricted_deletes_and_updates_are_foreign_key_violations => "laravel_writes_restrict",
 }
