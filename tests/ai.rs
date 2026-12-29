@@ -7808,11 +7808,6 @@ async fn audio_generation_openai_gemini_eleven_failover_and_storage() {
             .with("https://eleven.test/v1/text-to-speech/*", |req: &client::Request| {
                 assert_eq!(req.header("xi-api-key"), Some("test-eleven-key"));
                 assert!(
-                    req.url().contains("/text-to-speech/XrExE9yKIg1WjnnlVkGX"),
-                    "unexpected URL: {}",
-                    req.url()
-                );
-                assert!(
                     req.url().contains("output_format=mp3_44100_128"),
                     "expected output_format query param, got: {}",
                     req.url()
@@ -7870,6 +7865,34 @@ async fn audio_generation_openai_gemini_eleven_failover_and_storage() {
         events_fake.assert_dispatched_times::<ai::events::AudioGenerated>(3);
     })
     .await;
+}
+
+#[tokio::test]
+async fn elevenlabs_voices() {
+    test_app()
+        .scope(async || {
+            let http = client::fake()
+                .with(
+                    "https://eleven.test/v1/text-to-speech/*",
+                    client::response().body("audio"),
+                )
+                .prevent_stray_requests();
+            let provider = laravel::config::ai::ElevenLabs::with_api_key("key").base_url("https://eleven.test/v1");
+
+            for (speech, voice_id) in [
+                (ai::audio("Hello"), "QtY3JBOUKEB5xzrRfOKc"),
+                (ai::audio("Hello").female(), "QtY3JBOUKEB5xzrRfOKc"),
+                (ai::audio("Hello").male(), "fnYMz3F5gMEDGMWcH1ex"),
+                (ai::audio("Hello").voice("my-voice"), "my-voice"),
+            ] {
+                speech.provider(provider.clone()).await.unwrap();
+                assert_eq!(
+                    http.recorded().last().unwrap().0.url(),
+                    format!("https://eleven.test/v1/text-to-speech/{voice_id}")
+                );
+            }
+        })
+        .await;
 }
 
 #[tokio::test]
@@ -8795,7 +8818,7 @@ async fn media_live_elevenlabs_audio_and_transcription() {
         // 1. TTS -> female voice (default) with query + body provider options
         let speech = "Hello from Laravel for Rust on ElevenLabs."
             .to_audio()
-            .female()
+            .voice(std::env::var("ELEVENLABS_TEST_VOICE_ID").map_or(ai::Voice::Female, ai::Voice::Custom))
             .provider("eleven")
             .provider_option("eleven", "output_format", json!("mp3_44100_128"))
             .provider_option(
@@ -8815,7 +8838,7 @@ async fn media_live_elevenlabs_audio_and_transcription() {
         // 2. TTS -> male voice
         let male_speech = "Testing male voice synthesis."
             .to_audio()
-            .male()
+            .voice(std::env::var("ELEVENLABS_TEST_MALE_VOICE_ID").map_or(ai::Voice::Male, ai::Voice::Custom))
             .provider("eleven")
             .await
             .expect("ElevenLabs male TTS failed");

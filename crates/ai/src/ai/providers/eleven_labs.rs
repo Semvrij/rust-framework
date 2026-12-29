@@ -16,8 +16,8 @@ use crate::ai::transcription::{
 use crate::http::client;
 use crate::{Error, Result};
 
-const DEFAULT_MALE_VOICE_ID: &str = "onwK4e9ZLuTAKqWW03F9";
-const DEFAULT_FEMALE_VOICE_ID: &str = "XrExE9yKIg1WjnnlVkGX";
+const DEFAULT_MALE_VOICE_ID: &str = "fnYMz3F5gMEDGMWcH1ex";
+const DEFAULT_FEMALE_VOICE_ID: &str = "QtY3JBOUKEB5xzrRfOKc";
 
 const AUDIO_QUERY_OPTIONS: &[&str] = &["output_format", "enable_logging", "optimize_streaming_latency"];
 const TRANSCRIPTION_QUERY_OPTIONS: &[&str] = &["enable_logging"];
