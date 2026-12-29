@@ -9,7 +9,9 @@ use std::time::{Duration, Instant, SystemTime};
 use futures_util::future::join_all;
 use tokio::sync::{Notify, OnceCell, OwnedSemaphorePermit, Semaphore};
 
-use crate::config::database::{ConnectionConfig, Endpoint, Host as EndpointHost, PasswordProvider, Source};
+use crate::config::database::{
+    ConnectionConfig, DEFAULT_ACQUIRE_TIMEOUT, Endpoint, Host as EndpointHost, PasswordProvider, Source,
+};
 use crate::db::{Driver, SqlStr};
 use crate::error::ErrorInternals as _;
 use crate::{Error, Result};
@@ -26,7 +28,7 @@ const PING_IDLE_AFTER: Duration = Duration::from_secs(1);
 const PING_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long a test waits for its one connection, which only an unfinished transaction or query
-/// can hold.
+/// can hold. A connection configured to wait longer than the default keeps its own time.
 const TEST_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
 
 const CHECKOUT_SAVEPOINT: &str = "SAVEPOINT laravel_checkout";
@@ -899,7 +901,7 @@ fn lazy_pools(entry: &Entry, endpoint: Option<&Endpoint>, mode: &Mode) -> Result
                     config.password_provider.clone(),
                     Arc::clone(&statements),
                     1,
-                    (*config.acquire_timeout).min(TEST_ACQUIRE_TIMEOUT),
+                    test_acquire_timeout(*config.acquire_timeout),
                     None,
                     None,
                     *pinned,
@@ -909,6 +911,14 @@ fn lazy_pools(entry: &Entry, endpoint: Option<&Endpoint>, mode: &Mode) -> Result
             Ok(pool)
         })
         .collect()
+}
+
+fn test_acquire_timeout(configured: Duration) -> Duration {
+    if configured > DEFAULT_ACQUIRE_TIMEOUT {
+        configured
+    } else {
+        configured.min(TEST_ACQUIRE_TIMEOUT)
+    }
 }
 
 fn is_sqlite(source: &Source) -> bool {
@@ -964,6 +974,13 @@ mod tests {
             system: now.system - Duration::from_hours(1),
         };
         assert_eq!(now.elapsed(after_step_back), Duration::from_mins(2));
+    }
+
+    #[test]
+    fn a_test_waits_shortly_unless_its_connection_asks_for_more_than_the_default() {
+        assert_eq!(test_acquire_timeout(DEFAULT_ACQUIRE_TIMEOUT), TEST_ACQUIRE_TIMEOUT);
+        assert_eq!(test_acquire_timeout(Duration::from_secs(1)), Duration::from_secs(1));
+        assert_eq!(test_acquire_timeout(Duration::from_mins(2)), Duration::from_mins(2));
     }
 
     #[cfg(feature = "database-postgres")]

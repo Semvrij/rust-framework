@@ -22,6 +22,10 @@ use super::Env;
 use crate::db::{SqlSafeStr, SqlStr};
 use crate::time::ExactDuration;
 
+/// The wait of a [`ConnectionConfig`] that sets no [`acquire_timeout`](ConnectionConfig::acquire_timeout).
+#[doc(hidden)]
+pub const DEFAULT_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// The named database connections, each to SQLite, PostgreSQL, MySQL, or MariaDB.
 ///
 /// | Field | Variable | Default |
@@ -311,7 +315,7 @@ impl ConnectionConfig {
             init_sql: Vec::new(),
             max_connections: 10,
             time_precision: 6,
-            acquire_timeout: ExactDuration::new(Duration::from_secs(30)),
+            acquire_timeout: ExactDuration::new(DEFAULT_ACQUIRE_TIMEOUT),
             idle_timeout: Some(ExactDuration::new(Duration::from_secs(600))),
             max_lifetime: Some(ExactDuration::new(Duration::from_mins(30))),
             write: None,
