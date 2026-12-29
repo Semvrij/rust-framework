@@ -208,46 +208,32 @@ impl<M: Model> Changes<M> {
         Self(Recorded::Values { before, after, changes })
     }
 
-    /// Returns the changes from `before` to `after` among `columns`, in field order.
-    pub(crate) fn between_columns(before: M, after: M, columns: &[&'static str]) -> Self {
-        let changes = M::META
-            .columns
-            .iter()
-            .filter(|field| columns.contains(&field.name))
-            .filter_map(|field| {
-                let (old, new) = ((field.value)(&before), (field.value)(&after));
-                (old != new).then(|| Change {
-                    column: field.name,
-                    old: old.into_owned(),
-                    new: new.into_owned(),
-                })
-            })
-            .collect();
-
-        Self(Recorded::Values { before, after, changes })
-    }
-
     /// Returns the changes from the column names that a queued `Updated` event stored.
     #[doc(hidden)]
     pub const fn columns_only(columns: Vec<&'static str>) -> Self {
         Self(Recorded::Columns(columns))
     }
 
-    /// Returns the changes from the same `before` model to a new `after` model among `columns`.
-    pub(crate) fn with_after(self, after: M, columns: &[&'static str]) -> Self {
+    /// Returns the changes from the same `before` model to a new `after` model.
+    pub(crate) fn to(self, after: M) -> Self {
         let Recorded::Values { before, .. } = self.0 else {
             names_only()
         };
-        Self::between_columns(before, after, columns)
+        Self::between(before, after)
     }
 
-    /// Returns whether every column of `model` in `columns` has its value from before the update.
-    pub(crate) fn undone_for(&self, model: &M, columns: &[&'static str]) -> bool {
+    /// Returns whether every column of `model` has its value from before the update.
+    pub(crate) fn undone_by(&self, model: &M) -> bool {
+        M::META.columns.iter().all(|field| !self.differs(field, model))
+    }
+
+    /// Returns whether `model`'s value of `column` differs from its value before the update.
+    pub(crate) fn changed_by(&self, model: &M, column: &str) -> bool {
         M::META
             .columns
             .iter()
-            .filter(|field| columns.contains(&field.name))
-            .all(|field| !self.differs(field, model))
+            .find(|field| field.name == column)
+            .is_some_and(|field| self.differs(field, model))
     }
 
     fn differs(&self, field: &super::Field<M>, model: &M) -> bool {
@@ -393,10 +379,9 @@ pub struct Created<M> {
     pub model: M,
 }
 
-/// The event that an update dispatches after writing columns.
+/// The event that an update dispatches after writing changes.
 ///
-/// An update with no columns set (such as when every [`Sometimes`](crate::validation::Sometimes)
-/// field is missing) doesn't dispatch the event. In a queued listener, `model` is the
+/// An update that changes nothing doesn't dispatch the event. In a queued listener, `model` is the
 /// row as the worker reads it, and `changes` holds only the names of the changed columns.
 #[derive(Clone, Debug)]
 pub struct Updated<M> {
@@ -440,11 +425,6 @@ tokio::task_local! {
 /// Work that `future` spawns with `tokio::spawn` still dispatches events.
 pub fn without_events<F: Future>(future: F) -> impl Future<Output = F::Output> {
     MUTED.scope((), future)
-}
-
-/// Reports whether the current task is inside `without_events`.
-pub(super) fn is_muted() -> bool {
-    MUTED.try_with(|()| ()).is_ok()
 }
 
 /// Dispatches a model event, unless the caller is inside `without_events`.

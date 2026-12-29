@@ -320,8 +320,8 @@ plain_values! {
     [] &str => String, |value| value.to_owned();
 }
 
-/// Keep the ciphertext from `before` when an update sets the value it already encrypts with the
-/// current key, so the column keeps its ciphertext and isn't reported as changed.
+/// Keep the ciphertext from `before` when an update set the value it already encrypts with the
+/// current key, so the update doesn't write the column.
 #[doc(hidden)]
 pub trait __KeepCiphertext {
     fn __keep(&mut self, before: &Self);

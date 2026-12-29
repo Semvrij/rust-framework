@@ -20,10 +20,7 @@ pub(crate) struct EventsServiceProvider;
 impl ServiceProvider for EventsServiceProvider {
     fn register(&self, app: &mut Registrar) {
         app.part(crate::broadcast::Fakes::default());
-        app.part(laravel_core::event::Dispatch {
-            dispatch: crate::event::dispatch_erased_event,
-            is_observed: crate::event::is_event_observed,
-        });
+        app.part(laravel_core::event::Dispatch(crate::event::dispatch_erased_event));
     }
 }
 

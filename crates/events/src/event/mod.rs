@@ -470,15 +470,6 @@ pub fn dispatch<E: Send + Sync + 'static>(event: E) -> impl Future<Output = Resu
     dispatch_with(event, crate::broadcast::Options::default())
 }
 
-/// Whether the current application has listeners or an active fake recording the event type `id`.
-pub fn is_event_observed(id: TypeId) -> bool {
-    let Some(context) = Context::current() else {
-        return false;
-    };
-    let dispatcher = Dispatcher::of(context.services());
-    dispatcher.listeners.contains_key(&id) || dispatcher.is_faked(id)
-}
-
 /// Dispatch an event from a crate below the dispatcher.
 pub fn dispatch_erased_event(
     id: TypeId,

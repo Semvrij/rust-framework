@@ -273,6 +273,7 @@ impl Dispatcher {
         true
     }
 
+    #[cfg(feature = "database")]
     pub(super) fn is_faked(&self, id: TypeId) -> bool {
         self.fakes
             .active()
