@@ -1,7 +1,7 @@
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Mutex, PoisonError};
 
-use super::Ulid;
-use uuid::Uuid;
+use super::{Ulid, Uuid};
+use ulid::{Generator, Overflow};
 
 const LETTERS: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
 const DIGITS: &str = "0123456789";
@@ -93,18 +93,14 @@ pub fn password(length: usize) -> String {
 /// Panics when the operating system can't provide random bytes.
 #[must_use]
 pub fn uuid() -> Uuid {
-    uuid::Builder::from_random_bytes(bytes()).into_uuid()
+    Uuid::new_v4()
 }
 
-/// Generates a version 7 UUID, which holds the system time in milliseconds followed by random
-/// bits.
-///
-/// IDs sort by the millisecond they were created in, and IDs from the same millisecond sort in
-/// random order.
+/// Generates a version 7 UUID. IDs generated in the same process sort in creation order,
+/// even within the same millisecond.
 ///
 /// ```
 /// let first = laravel::str::uuid7();
-/// std::thread::sleep(std::time::Duration::from_millis(2));
 ///
 /// assert!(laravel::str::uuid7() > first);
 /// ```
@@ -114,16 +110,11 @@ pub fn uuid() -> Uuid {
 /// Panics when the operating system can't provide random bytes.
 #[must_use]
 pub fn uuid7() -> Uuid {
-    let random: [u8; 10] = bytes();
-
-    uuid::Builder::from_unix_timestamp_millis(milliseconds(), &random).into_uuid()
+    Uuid::now_v7()
 }
 
-/// Generates a ULID, a 26-character ID that holds the system time in milliseconds followed by
-/// random bits.
-///
-/// IDs sort by the millisecond they were created in, and IDs from the same millisecond sort in
-/// random order.
+/// Generates a ULID, a 26-character ID that sorts in creation order. Within the same
+/// millisecond, each call in the same process increments the 80-bit random suffix.
 ///
 /// ```
 /// let id = laravel::str::ulid();
@@ -136,19 +127,13 @@ pub fn uuid7() -> Uuid {
 /// Panics when the operating system can't provide random bytes.
 #[must_use]
 pub fn ulid() -> Ulid {
-    ::ulid::Ulid::from_parts(milliseconds(), u128::from_be_bytes(bytes())).into()
-}
+    static GENERATOR: Mutex<Generator> = Mutex::new(Generator::new());
 
-fn milliseconds() -> u64 {
-    let since_epoch = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
-
-    u64::try_from(since_epoch.as_millis()).unwrap_or(u64::MAX)
-}
-
-fn bytes<const N: usize>() -> [u8; N] {
-    let mut bytes = [0; N];
-    getrandom::fill(&mut bytes).expect("the operating system couldn't provide random bytes");
-    bytes
+    let mut generator = GENERATOR.lock().unwrap_or_else(PoisonError::into_inner);
+    generator
+        .generate()
+        .unwrap_or_else(Overflow::commit_overflow_increment)
+        .into()
 }
 
 fn pick<T: Copy>(items: &[T]) -> T {
@@ -178,6 +163,8 @@ fn below(bound: usize) -> Result<usize, getrandom::Error> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
     use super::*;
 
     #[test]
@@ -207,7 +194,7 @@ mod tests {
 
     #[test]
     fn identifiers_carry_their_version_and_time() {
-        let before = milliseconds();
+        let before = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis()).unwrap();
         let (v4, v7, ulid) = (uuid(), uuid7(), ulid());
 
         assert_eq!(v4.get_version_num(), 4);
@@ -216,5 +203,13 @@ mod tests {
         assert!(seconds * 1000 + u64::from(nanos / 1_000_000) >= before);
         assert!(ulid.timestamp_ms() >= before);
         assert_ne!(uuid(), v4);
+    }
+
+    #[test]
+    fn time_ordered_ids_increase_on_consecutive_calls() {
+        for _ in 0..100 {
+            assert!(uuid7() < uuid7());
+            assert!(ulid() < ulid());
+        }
     }
 }
