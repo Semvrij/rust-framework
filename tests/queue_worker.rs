@@ -1649,7 +1649,7 @@ mod sqlite {
             app.command(command)
                 .await
                 .assert_exit_code(1)
-                .assert_error_output_contains("the default cache store `discard` keeps nothing");
+                .assert_error_output_contains("the cache store `discard` keeps nothing");
         }
     }
 }

@@ -64,6 +64,8 @@ pub(crate) use laravel_core::testing::fake_stack::{FakeGuard, FakeStack};
 use std::future::Future;
 use std::sync::Arc;
 
+use futures_util::future::LocalBoxFuture;
+
 use crate::Error;
 use crate::event::{Event, Listener};
 use crate::foundation::Application;
@@ -79,6 +81,11 @@ fn find_error<E: std::error::Error + Send + Sync + 'static>(error: &Error) -> Op
 /// Run the future that [`crate::test`] generates, on a new single-threaded runtime.
 #[doc(hidden)]
 pub fn __run<F: Future>(future: F) -> F::Output {
+    run_boxed(Box::pin(future))
+}
+
+// Compile the runtime once per return type, regardless of how many tests use it...
+fn run_boxed<T>(future: LocalBoxFuture<'_, T>) -> T {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -86,13 +93,18 @@ pub fn __run<F: Future>(future: F) -> F::Output {
         .block_on(future)
 }
 
-/// Seed the test application's factory faker from the test's name unless already seeded.
+/// Create the application inside the test runtime and run the test in its scope.
 #[doc(hidden)]
-pub fn __seed_test(app: &Application, name: &str) {
-    #[cfg(all(feature = "database", feature = "factories"))]
-    app.seed_faker_default(name);
-    #[cfg(not(all(feature = "database", feature = "factories")))]
-    let _ = (app, name);
+pub fn __run_scoped<T>(factory: fn() -> Application, name: &str, test: fn(&Application) -> LocalBoxFuture<'_, T>) -> T {
+    __run(async {
+        let app = factory();
+        #[cfg(all(feature = "database", feature = "factories"))]
+        app.seed_faker_default(name);
+        #[cfg(not(all(feature = "database", feature = "factories")))]
+        let _ = name;
+
+        app.scope(async || test(&app).await).await
+    })
 }
 
 /// Methods that move the application's clock, so a test can check what happens later without

@@ -14,7 +14,9 @@ use aws_sdk_s3::{
     types::{CompletedMultipartUpload, CompletedPart, Delete, ObjectIdentifier},
 };
 use aws_smithy_http_client::tls::{Provider, rustls_provider::CryptoMode};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
+use md5::{Digest, Md5};
 use std::{sync::Arc, time::SystemTime};
 
 /// An S3 disk's client and bucket, for sending requests that [`Disk`](super::Disk) has no method
@@ -328,6 +330,14 @@ impl Bucket for S3 {
             .delete_objects()
             .bucket(&self.config.bucket)
             .delete(delete)
+            .customize()
+            .mutate_request(|request| {
+                // Some S3-compatible services require Content-MD5 even when the SDK sends CRC32...
+                if let Some(body) = request.body().bytes() {
+                    let digest = STANDARD.encode(Md5::digest(body));
+                    request.headers_mut().insert("content-md5", digest);
+                }
+            })
             .send()
             .await
             .map_err(backend)?;

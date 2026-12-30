@@ -67,7 +67,7 @@ pub use self::driver::{
     ReservedJob,
 };
 #[doc(hidden)]
-pub use self::driver::{ErasedDriver, ErasedJob, Factories};
+pub use self::driver::{ErasedDriver, ErasedJob};
 #[doc(hidden)]
 pub use self::fake::JobListInternals;
 pub use self::fake::{CallbackList, JobList, JobTypes, Pushed, PushedBatch, QueueFake, fake};
@@ -329,7 +329,7 @@ type LazyConnection = LazyDriver<ConnectionDefinition, Arc<dyn ErasedDriver>>;
 pub struct QueueManager {
     config: QueueConfig,
     fakes: Arc<fake::Fakes>,
-    drivers: Factories,
+    drivers: Drivers,
     created: Mutex<HashMap<String, Arc<LazyConnection>>>,
     services: Container,
     /// Whether the application runs in the `testing` environment, where every job goes to the
@@ -342,7 +342,7 @@ pub struct QueueManager {
 /// The `laravel` crate doesn't export this trait, so applications can't call these methods.
 pub trait QueueManagerInternals: Sized {
     /// Build a queue manager from configuration, registered drivers, and the container.
-    fn new(config: &QueueConfig, drivers: Factories, services: Container, testing: bool) -> Self;
+    fn new(config: &QueueConfig, drivers: Drivers, services: Container, testing: bool) -> Self;
 
     /// Resolve the application's registered queue manager.
     fn of(services: &Services) -> Inject<Self>;
@@ -367,7 +367,7 @@ pub trait QueueManagerInternals: Sized {
 }
 
 impl QueueManagerInternals for QueueManager {
-    fn new(config: &QueueConfig, drivers: Factories, services: Container, testing: bool) -> Self {
+    fn new(config: &QueueConfig, drivers: Drivers, services: Container, testing: bool) -> Self {
         Self {
             config: config.clone(),
             testing,
@@ -517,7 +517,7 @@ impl QueueManager {
         let driver = driver.unwrap_or_else(|| {
             let factory = self
                 .drivers
-                .0
+                .factories
                 .get(&config.driver().to_ascii_lowercase())
                 .cloned()
                 .unwrap_or_else(|| Arc::new(|services, definition| Box::pin(built_in(services, definition))));
@@ -693,6 +693,14 @@ where
 #[track_caller]
 pub fn manager() -> Inject<QueueManager> {
     container::built("laravel::queue::manager()")
+}
+
+fn cache_store() -> Result<crate::cache::Repository> {
+    let cache = crate::cache::manager();
+    match &manager().drivers.cache_store {
+        Some(name) => cache.store(name),
+        None => cache.default_store(),
+    }
 }
 
 /// Dispatch a job to its queue.

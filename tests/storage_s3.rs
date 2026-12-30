@@ -373,6 +373,39 @@ async fn write_options_apply_to_every_request_that_creates_an_object() {
 }
 
 #[tokio::test]
+async fn batch_deletes_send_the_md5_of_the_serialized_body() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use md5::{Digest, Md5};
+
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let server = axum::Router::new().route(
+        "/reports/",
+        axum::routing::post(|headers: HeaderMap, body: Bytes| async move {
+            let expected = STANDARD.encode(Md5::digest(&body));
+            if headers.get("content-md5").is_none_or(|value| value != &expected) {
+                return Err(axum::http::StatusCode::BAD_REQUEST);
+            }
+
+            Ok("<DeleteResult/>")
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+    let root = tempfile::tempdir().unwrap();
+    let disk = StorageManager::new(&Filesystems::default(), root.path())
+        .build(
+            S3Disk::new("reports", "us-east-1")
+                .endpoint(endpoint)
+                .path_style()
+                .credentials("storage-test", "storage-test-secret"),
+        )
+        .unwrap();
+
+    disk.delete_many(["sales&returns.csv", "expenses.csv"]).await.unwrap();
+}
+
+#[tokio::test]
 async fn s3_buckets_share_the_disks_client_and_prefix() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let mut config = Filesystems::default();

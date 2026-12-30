@@ -1429,7 +1429,7 @@ struct Registered {
     cache: Option<crate::cache::Factories>,
     storage: Option<crate::storage::Factories>,
     mail: crate::mail::Factories,
-    queue: crate::queue::Factories,
+    queue: crate::queue::Drivers,
     workflow: crate::workflow::Factories,
 }
 

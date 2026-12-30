@@ -32,6 +32,8 @@ async fn increment(_: Inject<Counter>) -> String {
 }
 
 fn application() -> Application {
+    assert!(tokio::runtime::Handle::try_current().is_ok());
+
     Application::configure()
         .replace_env(Env::from_iter([
             ("APP_ENV", "testing"),
@@ -117,6 +119,12 @@ async fn request_contexts_do_not_replace_the_test_context(app: Application) {
 #[laravel::test(app = crate::application)]
 fn a_named_factory_scopes_a_test_without_the_argument() {
     assert_eq!(laravel::config().app.name, "Attribute tests");
+}
+
+#[laravel::test(app = crate::application)]
+async fn scoped_tests_can_await_non_send_futures() {
+    let count = tokio::task::LocalSet::new().run_until(memo()).await;
+    assert_eq!(count, 1);
 }
 
 #[laravel::test]

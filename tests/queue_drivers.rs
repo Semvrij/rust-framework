@@ -335,6 +335,74 @@ async fn stopping_the_worker_cancels_a_reserve_that_is_waiting_for_a_job() {
 }
 
 #[tokio::test]
+async fn queues_share_a_named_store_without_changing_the_application_cache() {
+    #[derive(Queueable)]
+    struct Refresh(u32);
+
+    #[job(debounce_for = 5.seconds(), tries = 4, max_errors = 2)]
+    impl Refresh {
+        async fn handle(self, records: Inject<Records>) -> laravel::Result<()> {
+            records.push(format!("refresh {}", self.0));
+            Err(laravel::abort_with(503, "offline"))
+        }
+    }
+
+    let app = Application::configure()
+        .replace_env(Env::from_iter([("CACHE_STORE", "discard")]))
+        .with_config(|config, _| {
+            config.queue.default = "memory".into();
+            config.queue.failed = laravel::config::queue::FailedJobs::Discard;
+            config
+                .queue
+                .add_connection("memory", ConnectionConfig::custom("memory"));
+        })
+        .with_services(|app| {
+            app.instance(Records::default());
+            app.instance(tokio::sync::Notify::new());
+            app.queue()
+                .use_cache("memory")
+                .extend("memory", |_, _| async { Ok(MemoryDriver(Arc::default())) });
+        })
+        .create();
+
+    let rebuild = || app.scope(async || Rebuild { wait: false }.dispatch().await);
+    assert!(rebuild().await.unwrap().is_some());
+    assert!(rebuild().await.unwrap().is_none());
+    app.scope(async || {
+        assert_eq!(laravel::cache::manager().default_store_name(), "discard");
+        Refresh(1).dispatch().await?;
+        Refresh(2).dispatch().await
+    })
+    .await
+    .unwrap();
+
+    app.command("queue:pause --all").await.assert_successful();
+    work(&app, "").await.assert_successful();
+    assert!(records(&app).await.is_empty());
+
+    app.command("queue:continue --all").await.assert_successful();
+    work(&app, "").await.assert_successful();
+    assert_eq!(records(&app).await, ["rebuilt", "refresh 2", "refresh 2"]);
+    assert!(rebuild().await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn an_unknown_queue_cache_store_stops_the_application() {
+    let error = Application::configure()
+        .replace_env(Env::default())
+        .with_services(|app| {
+            app.queue().use_cache("missing");
+        })
+        .try_create()
+        .unwrap_err();
+
+    assert_eq!(
+        error,
+        StartupError::Queue("queue cache store `missing` isn't defined".into())
+    );
+}
+
+#[tokio::test]
 async fn connections_using_an_unregistered_driver_stop_the_application() {
     let error = Application::configure()
         .replace_env(Env::default())

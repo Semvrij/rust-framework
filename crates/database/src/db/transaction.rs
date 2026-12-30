@@ -496,6 +496,16 @@ fn rejected_by_database(driver: Driver, error: &Error, committing: bool) -> bool
     }
 }
 
+/// MySQL commits the whole transaction on statements such as `TRUNCATE`, so its savepoints no longer
+/// exist to release or roll back to. After an error that rolled the transaction back, Laravel stops
+/// before this.
+fn savepoint_already_committed(driver: Driver, error: &DatabaseError) -> bool {
+    matches!(driver, Driver::MySql | Driver::MariaDb)
+        && error
+            .as_server_error()
+            .is_some_and(|server| server.mysql_errno == Some(1305))
+}
+
 pub(super) struct SharedState {
     physical: Arc<Mutex<Physical>>,
     /// Set when a level ends while another holder has the connection locked, so it can't record that in
@@ -845,7 +855,13 @@ impl Locked {
         let result = tracing::Instrument::instrument(connection.execute_simple(&exec_sql), span.clone())
             .await
             .map(|_| ())
-            .map_err(Error::from);
+            .or_else(|error| {
+                if savepoint_already_committed(driver, &error) {
+                    Ok(())
+                } else {
+                    Err(Error::from(error))
+                }
+            });
         let elapsed = started.elapsed();
 
         if let Err(error) = &result {

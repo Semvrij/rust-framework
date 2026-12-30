@@ -33,7 +33,7 @@ impl Unique {
     }
 
     pub(super) fn lock(&self, job: &str) -> Result<crate::cache::Lock> {
-        crate::cache::lock(&self.key(job), self.ttl)
+        Ok(super::cache_store()?.lock(&self.key(job), self.ttl))
     }
 }
 
@@ -138,7 +138,8 @@ impl Payload {
         if let Some(unique) = &self.unique
             && let Some(owner) = &unique.owner
         {
-            crate::cache::restore_lock(&unique.key(&self.job), owner)?
+            super::cache_store()?
+                .restore_lock(&unique.key(&self.job), owner)
                 .release()
                 .await?;
         }

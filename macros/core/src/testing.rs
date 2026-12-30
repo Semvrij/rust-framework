@@ -57,23 +57,27 @@ pub(crate) fn expand(args: Args, function: ItemFn) -> syn::Result<TokenStream> {
     let ItemFn { attrs, vis, sig, block } = function;
     let name = &sig.ident;
     let output = &sig.output;
-    let await_test = sig.asyncness.as_ref().map(|_| quote! { .await });
     let run = if scoped {
         let factory = args
             .app
             .map_or_else(|| quote! { ::app::testing::create }, |path| quote! { #path });
         let application = Ident::new("application", Span::mixed_site());
         let argument = takes_application.then(|| quote! { #application.clone() });
+        let future = if sig.asyncness.is_some() {
+            quote! { #name(#argument) }
+        } else {
+            quote! { async move { #name(#argument) } }
+        };
+
         quote! {
-            let #application: ::laravel::Application = #factory();
-            ::laravel::testing::__seed_test(
-                &#application,
+            ::laravel::testing::__run_scoped(
+                || #factory(),
                 ::core::concat!(::core::module_path!(), "::", ::core::stringify!(#name)),
-            );
-            #application.scope(async || #name(#argument) #await_test).await
+                |#application| ::std::boxed::Box::pin(#future),
+            )
         }
     } else {
-        quote! { #name().await }
+        quote! { ::laravel::testing::__run(#name()) }
     };
 
     Ok(quote! {
@@ -81,7 +85,7 @@ pub(crate) fn expand(args: Args, function: ItemFn) -> syn::Result<TokenStream> {
         #[::core::prelude::v1::test]
         #vis fn #name() #output {
             #sig #block
-            ::laravel::testing::__run(async { #run })
+            #run
         }
     })
 }
