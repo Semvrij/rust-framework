@@ -57,28 +57,23 @@ pub(crate) fn expand(args: Args, function: ItemFn) -> syn::Result<TokenStream> {
     let ItemFn { attrs, vis, sig, block } = function;
     let name = &sig.ident;
     let output = &sig.output;
-    let application = Ident::new("application", Span::mixed_site());
-    let argument = takes_application.then(|| quote! { #application });
-    // Boxed, so that what runs a test is compiled once per return type and not once per test...
-    let future = if sig.asyncness.is_some() {
-        quote! { ::std::boxed::Box::pin(#name(#argument)) }
-    } else {
-        quote! { ::std::boxed::Box::pin(async move { #name(#argument) }) }
-    };
+    let await_test = sig.asyncness.as_ref().map(|_| quote! { .await });
     let run = if scoped {
         let factory = args
             .app
             .map_or_else(|| quote! { ::app::testing::create }, |path| quote! { #path });
-        let parameter = argument.unwrap_or_else(|| quote! { _ });
+        let application = Ident::new("application", Span::mixed_site());
+        let argument = takes_application.then(|| quote! { #application.clone() });
         quote! {
-            ::laravel::testing::__run_scoped(
-                || #factory(),
+            let #application: ::laravel::Application = #factory();
+            ::laravel::testing::__seed_test(
+                &#application,
                 ::core::concat!(::core::module_path!(), "::", ::core::stringify!(#name)),
-                |#parameter: ::laravel::Application| #future,
-            )
+            );
+            #application.scope(async || #name(#argument) #await_test).await
         }
     } else {
-        quote! { ::laravel::testing::__run_boxed(#future) }
+        quote! { #name().await }
     };
 
     Ok(quote! {
@@ -86,7 +81,7 @@ pub(crate) fn expand(args: Args, function: ItemFn) -> syn::Result<TokenStream> {
         #[::core::prelude::v1::test]
         #vis fn #name() #output {
             #sig #block
-            #run
+            ::laravel::testing::__run(async { #run })
         }
     })
 }
