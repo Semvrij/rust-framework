@@ -5,6 +5,7 @@ mod app;
 mod commands;
 pub mod config;
 mod extract;
+mod middleware;
 mod primitives;
 mod registry;
 mod request;
@@ -23,7 +24,8 @@ pub use self::app::{AppMeta, Library, Permission, Visibility};
 pub use self::commands::register as __register_commands;
 #[doc(hidden)]
 pub use self::extract::{__App, __Bind, __BindModel, __BindValue, __extract, __input, __valid, __variables};
-pub use self::extract::{Completes, Extracts, IntoOutcome};
+pub use self::extract::{Completes, Extracts, IntoOutcome, ToolMiddleware};
+pub use self::middleware::{Next, ToolCall, ToolResult};
 pub use self::primitives::{Prompt, Resource, Tool};
 #[doc(hidden)]
 pub use self::registry::{__Primitive, __ServerRegistration};

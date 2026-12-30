@@ -27,7 +27,8 @@ use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, Stream
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
 
-use super::extract::{Extracts, allowed, permitted};
+use super::extract::{Extracts, ToolMiddleware, allowed, permitted};
+use super::middleware::{Next as NextCall, ToolCall, ToolFailed, ToolResult};
 use super::primitives::{Prompt, Resource, Tool, When};
 use super::registry::{self, Discovered};
 use super::request::{Call, Completion};
@@ -38,6 +39,7 @@ use crate::config::Config;
 use crate::container::Services;
 use crate::context::{Context, Internals as _};
 use crate::crypt::KeyError;
+use crate::errors::panic::Panic;
 use crate::http::{
     IntoMiddleware, Middleware, MiddlewareGroup, Next, Request as HttpRequest, Response as HttpResponse,
 };
@@ -58,6 +60,7 @@ const CACHEABLE: [&str; 6] = [
     "skills/list",
 ];
 
+type Around = Arc<dyn Fn(Parts, NextCall) -> BoxFuture<'static, Result<ToolResult>> + Send + Sync>;
 type Method = Arc<dyn Fn(Parts, Value) -> BoxFuture<'static, Result<Value>> + Send + Sync>;
 
 /// An icon for a server, tool, prompt, or resource. A path without a scheme is a file in
@@ -226,6 +229,7 @@ pub struct Server {
     prompts: Vec<Prompt>,
     resources: Vec<Resource>,
     tool_providers: Vec<Provider<Tool>>,
+    tool_middleware: Vec<Around>,
     prompt_providers: Vec<Provider<Prompt>>,
     resource_providers: Vec<Provider<Resource>>,
     skills: Vec<SkillEntry>,
@@ -358,6 +362,34 @@ impl Server {
         self
     }
 
+    /// Runs `middleware` around every tool call of the server, including tools that are added
+    /// later or come from a provider. The first middleware added is the outermost.
+    ///
+    /// The middleware is an async function whose arguments are extractors, such as
+    /// [`ToolCall`], then [`mcp::Next`](super::Next).
+    ///
+    /// ```no_run
+    /// use laravel::mcp::{self, Server, ToolCall, ToolResult};
+    ///
+    /// #[mcp::server]
+    /// pub fn server(server: &mut Server) {
+    ///     server.tool_middleware(timed);
+    /// }
+    ///
+    /// async fn timed(call: ToolCall, next: mcp::Next) -> laravel::Result<ToolResult> {
+    ///     let started = std::time::Instant::now();
+    ///     let result = next.run().await;
+    ///     println!("{} took {:?}", call.name(), started.elapsed());
+    ///
+    ///     result
+    /// }
+    /// ```
+    pub fn tool_middleware<T, F: ToolMiddleware<T>>(&mut self, middleware: F) -> &mut Self {
+        self.tool_middleware
+            .push(Arc::new(move |parts, next| middleware.__call(parts, next)));
+        self
+    }
+
     /// Adds the prompts that `provider` returns for each request.
     pub fn prompts_from<T, F: Extracts<T, Vec<Prompt>>>(&mut self, provider: F) -> &mut Self {
         self.prompt_providers
@@ -424,6 +456,7 @@ impl Server {
             prompts: Vec::new(),
             resources: Vec::new(),
             tool_providers: Vec::new(),
+            tool_middleware: Vec::new(),
             prompt_providers: Vec::new(),
             resource_providers: Vec::new(),
             skills: Vec::new(),
@@ -542,6 +575,7 @@ impl Server {
             prompts: self.prompts,
             resources: self.resources,
             tool_providers: self.tool_providers,
+            tool_middleware: self.tool_middleware,
             prompt_providers: self.prompt_providers,
             resource_providers: self.resource_providers,
             skills,
@@ -591,6 +625,7 @@ pub(crate) struct Built {
     pub(crate) prompts: Vec<Prompt>,
     pub(crate) resources: Vec<Resource>,
     tool_providers: Vec<Provider<Tool>>,
+    tool_middleware: Vec<Around>,
     prompt_providers: Vec<Provider<Prompt>>,
     resource_providers: Vec<Provider<Resource>>,
     pub(crate) skills: Skills,
@@ -899,10 +934,26 @@ impl Built {
             .handler
             .ok_or_else(|| ErrorData::internal_error(format!("The tool [{name}] has no handler."), None))?;
         let arguments = Value::Object(request.arguments.unwrap_or_default());
+        let mut around = parts.clone();
+        around.extensions.insert(ToolCall {
+            name: tool.spec.name.into_owned(),
+            arguments: arguments.clone(),
+            read_only: tool
+                .spec
+                .annotations
+                .is_some_and(|annotations| annotations.read_only_hint == Some(true)),
+        });
+        // A runtime tool's closure runs as soon as it's called, so call it only when middleware does...
+        let mut next = NextCall(Box::pin(async move { handler(parts, arguments).await.map(ToolResult) }));
+        for middleware in self.tool_middleware.iter().rev() {
+            next = NextCall(middleware(around.clone(), next));
+        }
 
-        Ok(handler(parts, arguments)
-            .await
-            .unwrap_or_else(|error| self.tool_error(error)))
+        match next.run().await {
+            Ok(result) => Ok(result.0),
+            Err(error) if error.is::<Panic>() => Err(self.internal(error)),
+            Err(error) => Ok(self.tool_error(error)),
+        }
     }
 
     /// A failed tool's result, which the model reads.
@@ -911,9 +962,16 @@ impl Built {
         if let Some(invalid) = invalid_input(&error) {
             return error_result(validation_message(invalid));
         }
+        if let Some(ToolFailed(result)) = error.downcast_ref() {
+            return result.clone();
+        }
         if matches!(
             error.status(),
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND | StatusCode::UNPROCESSABLE_ENTITY
+            StatusCode::UNAUTHORIZED
+                | StatusCode::FORBIDDEN
+                | StatusCode::NOT_FOUND
+                | StatusCode::UNPROCESSABLE_ENTITY
+                | StatusCode::TOO_MANY_REQUESTS
         ) {
             return error_result(crate::errors::public_message(&error));
         }

@@ -12,6 +12,7 @@ use http::{Method, StatusCode};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
+use super::middleware::{Next, ToolResult};
 use crate::errors::report::PendingError;
 use crate::routing::__Parameter as Variable;
 use crate::validation::{Valid, ValidatesRequest};
@@ -99,6 +100,19 @@ pub trait Completes<T>: Clone + Send + Sync + 'static {
     fn __call(&self, parts: Parts, value: String) -> BoxFuture<'static, Result<super::Completion>>;
 }
 
+/// An async function that runs around tool calls: extractors, such as
+/// [`ToolCall`](super::ToolCall) and `Authenticated<User>`, then [`Next`]. It returns a
+/// [`ToolResult`] or `laravel::Result<ToolResult>`.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` isn't tool middleware",
+    label = "pass an async function whose last argument is `mcp::Next`, and whose others are owned extractors",
+    note = "call the tool with `next.run().await`, which returns `laravel::Result<mcp::ToolResult>`"
+)]
+pub trait ToolMiddleware<T>: Clone + Send + Sync + 'static {
+    #[doc(hidden)]
+    fn __call(&self, parts: Parts, next: Next) -> BoxFuture<'static, Result<ToolResult>>;
+}
+
 macro_rules! extracts {
     ($($arg:ident),*) => {
         #[allow(non_snake_case, unused_mut, unused_variables, reason = "the zero-argument impl uses neither the parts nor the type names")]
@@ -132,6 +146,23 @@ macro_rules! extracts {
                 Box::pin(async move {
                     $(let $arg = $arg::from_request_parts(&mut parts, &()).await.map_err(rejected)?;)*
                     function(value, $($arg),*).await.__into_outcome()
+                })
+            }
+        }
+
+        #[allow(non_snake_case, unused_mut, unused_variables, reason = "the zero-argument impl uses neither the parts nor the type names")]
+        impl<F, Fut, $($arg,)*> ToolMiddleware<($($arg,)*)> for F
+        where
+            F: Fn($($arg,)* Next) -> Fut + Clone + Send + Sync + 'static,
+            Fut: Future + Send + 'static,
+            Fut::Output: IntoOutcome<ToolResult>,
+            $($arg: FromRequestParts<()> + Send + 'static,)*
+        {
+            fn __call(&self, mut parts: Parts, next: Next) -> BoxFuture<'static, Result<ToolResult>> {
+                let function = self.clone();
+                Box::pin(async move {
+                    $(let $arg = $arg::from_request_parts(&mut parts, &()).await.map_err(rejected)?;)*
+                    function($($arg,)* next).await.__into_outcome()
                 })
             }
         }
