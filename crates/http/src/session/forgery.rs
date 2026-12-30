@@ -33,9 +33,9 @@ pub struct TokenMismatch;
 /// `X-CSRF-TOKEN` header, or the `X-XSRF-TOKEN` header that JavaScript clients, including
 /// Inertia, send from the `XSRF-TOKEN` cookie. Precognition responses leave that cookie unchanged.
 ///
-/// `PreventRequestForgery` reads the session, so it must run after
-/// [`StartSession`](super::StartSession), as it does in the `web` group. Without a session, it
-/// responds with a `500`.
+/// Unless you call [`origin_only`](Self::origin_only), this middleware must run after
+/// [`StartSession`](super::StartSession), as it does in the `web` group. Without a session,
+/// the default middleware responds with a `500`.
 ///
 /// When a request carries more than one token, the `_token` field wins, then `X-CSRF-TOKEN`, then
 /// `X-XSRF-TOKEN`. The middleware looks for `_token` only in form and JSON bodies. It never reads
@@ -80,11 +80,13 @@ impl PreventRequestForgery {
         self
     }
 
-    /// Check only `Sec-Fetch-Site`, with no CSRF token fallback, and stop setting the `XSRF-TOKEN`
-    /// cookie. A request that fails the check gets a `403`.
+    /// Check the request's origin without reading the session or setting the `XSRF-TOKEN` cookie.
+    /// A request that fails the check gets a `403`, even if it carries a valid CSRF token.
     ///
-    /// Browsers send `Sec-Fetch-Site` only over HTTPS, so with this setting, every state-changing
-    /// request over plain HTTP fails.
+    /// When the browser omits `Sec-Fetch-Site`, as it does over plain HTTP, it must send a single
+    /// `Origin` header that matches [`Request::origin`]. Behind a reverse proxy, configure
+    /// [trusted proxies](crate::http::MiddlewareConfig::trust_proxies) so Laravel sees the original
+    /// scheme, host, and port.
     #[must_use]
     pub const fn origin_only(mut self) -> Self {
         self.origin_only = true;
@@ -99,13 +101,23 @@ impl PreventRequestForgery {
         self
     }
 
-    fn has_valid_origin(&self, request: &Request) -> Result<bool> {
-        match request.header("sec-fetch-site") {
-            Some("same-origin") => Ok(true),
-            Some("same-site") if self.allow_same_site => Ok(true),
-            _ if self.origin_only => Err(abort_with(403, "Origin mismatch.")),
-            _ => Ok(false),
+    fn has_valid_origin(&self, request: &Request) -> bool {
+        if let Some(site) = request.headers().get("sec-fetch-site") {
+            return site == "same-origin" || (self.allow_same_site && site == "same-site");
         }
+        if !self.origin_only {
+            return false;
+        }
+
+        let mut origins = request.headers().get_all(header::ORIGIN).iter();
+        let (Some(origin), None) = (origins.next(), origins.next()) else {
+            return false;
+        };
+
+        url::Url::parse(&request.origin()).is_ok_and(|url| {
+            let expected = url.origin();
+            expected.is_tuple() && origin == expected.ascii_serialization().as_str()
+        })
     }
 
     async fn tokens_match(request: &mut Request, session: &Session) -> Result<bool> {
@@ -149,23 +161,27 @@ impl PreventRequestForgery {
 
 impl Middleware for PreventRequestForgery {
     async fn handle(&self, mut request: Request, next: Next) -> Result<Response> {
+        let is_reading = matches!(*request.method(), Method::GET | Method::HEAD | Method::OPTIONS);
+        let is_excepted = self.except.iter().any(|pattern| request.resembles(pattern));
+        let allowed = is_reading || is_excepted || self.has_valid_origin(&request);
+
+        if self.origin_only {
+            if !allowed {
+                return Err(abort_with(403, "Origin mismatch."));
+            }
+
+            return Ok(next.run(request).await);
+        }
+
         let session = request.extension::<Session>().cloned().ok_or_else(|| {
             crate::error::fail("PreventRequestForgery needs a session: it must run after StartSession")
         })?;
 
-        let is_reading = matches!(*request.method(), Method::GET | Method::HEAD | Method::OPTIONS);
-        let is_excepted = self.except.iter().any(|pattern| request.resembles(pattern));
-
-        let allowed = is_reading
-            || is_excepted
-            || self.has_valid_origin(&request)?
-            || Self::tokens_match(&mut request, &session).await?;
-
-        if !allowed {
+        if !allowed && !Self::tokens_match(&mut request, &session).await? {
             return Err(TokenMismatch.into());
         }
 
-        let refresh_cookie = !self.origin_only && !request.is_precognitive();
+        let refresh_cookie = !request.is_precognitive();
         let config = request.shared_config();
         let mut response = next.run(request).await;
 

@@ -1072,6 +1072,14 @@ fn origin_only_app() -> Application {
         .with_config(|config, _| configure(config, Driver::Memory))
         .with_routing(|routing, _| {
             routing.web(routes);
+            routing.routes(|route| {
+                route
+                    .middleware(PreventRequestForgery::new().origin_only())
+                    .group(|route| {
+                        route.get("/contact", || async { "form" });
+                        route.post("/contact", || async { "sent" });
+                    });
+            });
         })
         .with_middleware(|middleware, _| {
             middleware.replace(PreventRequestForgery::new().origin_only());
@@ -1089,6 +1097,55 @@ async fn origin_only_protection_rejects_cross_site_requests_and_sets_no_token() 
         .assert_header_missing("x-csrf-error");
     app.post("/echo").await.assert_ok();
     assert!(app.get("/show").await.cookie("XSRF-TOKEN").is_none());
+}
+
+#[tokio::test]
+async fn origin_only_protects_forms_without_a_session() {
+    let app = origin_only_app();
+
+    app.get("/contact")
+        .await
+        .assert_ok()
+        .assert_header_missing("set-cookie");
+    app.post("/contact")
+        .await
+        .assert_ok()
+        .assert_header_missing("set-cookie");
+    app.post("/contact")
+        .header("sec-fetch-site", "cross-site")
+        .header("origin", "http://localhost")
+        .await
+        .assert_forbidden();
+}
+
+#[tokio::test]
+async fn origin_only_requires_a_matching_origin_without_fetch_metadata() {
+    use tower::ServiceExt;
+
+    let origin_only = origin_only_app().into_router();
+    let default = app(Driver::Memory).into_router();
+    for (router, origins, expected) in [
+        (&origin_only, vec!["http://localhost"], 200),
+        (&default, vec!["http://localhost"], 403),
+        (&origin_only, vec![], 403),
+        (&origin_only, vec!["null"], 403),
+        (&origin_only, vec!["https://localhost"], 403),
+        (&origin_only, vec!["http://localhost:8080"], 403),
+        (&origin_only, vec!["http://other.test"], 403),
+        (&origin_only, vec!["http://localhost", "http://localhost"], 403),
+    ] {
+        let mut request = http::Request::post("/echo").header(header::HOST, "localhost:80");
+        for origin in &origins {
+            request = request.header(header::ORIGIN, *origin);
+        }
+
+        let response = router
+            .clone()
+            .oneshot(request.body(axum::body::Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected, "{origins:?}");
+    }
 }
 
 #[tokio::test]
