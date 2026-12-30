@@ -75,8 +75,6 @@
 - ## Communication
     - [Mail](mail.md)
     - [Notifications](notifications.md)
-    - [Slack](slack.md)
-    - [SMS](sms.md)
 - ## Utilities
     - [Dates and Time](time.md)
     - [Lottery](lottery.md)

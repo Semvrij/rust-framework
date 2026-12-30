@@ -566,7 +566,7 @@ pub use laravel_rust_model_macros::row;
 /// Updates a model, or the rows of a model query, with struct syntax.
 ///
 /// For a model, the macro returns the model's update builder, so you may chain `.quietly()`.
-/// Awaiting the builder writes the columns that changed.
+/// Awaiting the builder writes the columns you set.
 ///
 /// ```no_run
 /// # use laravel::model::{Fill, model};

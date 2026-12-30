@@ -6,7 +6,9 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Display;
 use std::io::ErrorKind;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::SystemTime;
 
 use icu_locale_core::Locale as LanguageTag;
 use icu_locale_fallback::LocaleFallbacker;
@@ -16,6 +18,7 @@ use self::plural::Line;
 pub use self::plural::{CATEGORIES as PLURAL_CATEGORIES, plural_forms};
 use crate::context::{Context, Internals};
 use crate::embed::{Embedded, EmbeddedInternals};
+use crate::foundation::telemetry;
 use crate::str::Str;
 
 /// Translates `text` into the current language, filling in its placeholders.
@@ -58,8 +61,12 @@ pub use crate::__lang_get as get;
 #[must_use]
 pub fn __get(text: &str, replacements: &[(&str, String)]) -> String {
     let context = Context::expect("lang::get!");
+    let catalog = context.part::<Translations>().current();
 
-    replace(find(&context, text).map_or(text, |(_, line)| line.text()), replacements)
+    replace(
+        catalog.find(&context, text).map_or(text, |(_, line)| line.text()),
+        replacements,
+    )
 }
 
 /// Translates the singular or plural form of a text, whichever `count` needs in the current
@@ -156,7 +163,7 @@ pub fn set_locale(locale: impl Into<String>) {
 #[must_use]
 pub fn negotiate(context: &Context, preferred: &[String]) -> String {
     let default = &context.config().app.locale;
-    let translations = context.part::<Translations>();
+    let translations = context.part::<Translations>().current();
     let translated = translations.locales.values().filter(|locale| locale.application);
     let locales: Vec<(&String, Vec<String>)> = std::iter::once(default)
         .chain(translated.map(|locale| &locale.name))
@@ -188,9 +195,12 @@ pub fn negotiate(context: &Context, preferred: &[String]) -> String {
 #[doc(hidden)]
 #[must_use]
 pub fn translate(text: &str) -> Cow<'_, str> {
-    Context::with_current(|context| find(context, text).map(|(_, line)| line.text().to_owned()))
-        .flatten()
-        .map_or(Cow::Borrowed(text), Cow::Owned)
+    Context::with_current(|context| {
+        let catalog = context.part::<Translations>().current();
+        catalog.find(context, text).map(|(_, line)| line.text().to_owned())
+    })
+    .flatten()
+    .map_or(Cow::Borrowed(text), Cow::Owned)
 }
 
 /// Translates `plural` into the form for `count`, filling in its placeholders. Without a
@@ -200,7 +210,10 @@ pub fn translate(text: &str) -> Cow<'_, str> {
 pub fn choose(count: impl Display, singular: &str, plural: &str, replacements: &[(&str, String)]) -> String {
     let count = count.to_string();
     let translated = Context::with_current(|context| {
-        find(context, plural).map(|(locale, line)| line.for_count(&count, &locale.name).to_owned())
+        let catalog = context.part::<Translations>().current();
+        catalog
+            .find(context, plural)
+            .map(|(locale, line)| line.for_count(&count, &locale.name).to_owned())
     })
     .flatten();
     let text = translated
@@ -212,24 +225,6 @@ pub fn choose(count: impl Display, singular: &str, plural: &str, replacements: &
     replacements.push(("count", count));
 
     replace(text, &replacements)
-}
-
-/// Looks for a translation in the current locale, the [broader](broader) locales it belongs to, and
-/// then the same for the fallback locale. Returns it with the locale it's from, whose plural rules
-/// it follows.
-fn find<'a>(context: &'a Context, text: &str) -> Option<(&'a Locale, &'a Line)> {
-    let translations = context.part::<Translations>();
-    if translations.locales.is_empty() {
-        return None;
-    }
-
-    let app = &context.config().app;
-    let locale = context.locale();
-    let locale = locale.as_deref().unwrap_or(&app.locale);
-
-    broader(locale)
-        .chain(broader(&app.fallback_locale))
-        .find_map(|locale| translations.find(&locale, text))
 }
 
 /// The [normalized](normalize) locale, and then each broader one whose readers share its script:
@@ -318,11 +313,32 @@ fn replacement<'a>(placeholder: &str, replacements: &'a [(&str, String)]) -> Opt
 #[doc(hidden)]
 #[derive(Debug, Default)]
 pub struct Translations {
+    /// In debug mode only the packages are fixed. Otherwise this is the complete catalog.
+    fixed: Arc<Catalog>,
+    reload: Option<Reload>,
+}
+
+#[derive(Debug)]
+struct Reload {
+    directory: PathBuf,
+    current: Mutex<Arc<Snapshot>>,
+}
+
+#[derive(Debug)]
+struct Snapshot {
+    fingerprint: Result<Fingerprint, String>,
+    catalog: Arc<Catalog>,
+}
+
+type Fingerprint = BTreeMap<String, (SystemTime, u64)>;
+
+#[derive(Clone, Debug, Default)]
+struct Catalog {
     /// Each locale's translations, by its [normalized](normalize) name.
     locales: BTreeMap<String, Locale>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct Locale {
     /// The locale as its file spells it, such as `pt_BR`.
     name: String,
@@ -340,36 +356,119 @@ impl Translations {
     ///
     /// Returns an error naming a file that can't be read or holds an invalid translation.
     pub fn load(directory: &Path, packages: &[Embedded], debug: bool) -> Result<Self, String> {
-        let mut translations = Self::default();
+        let mut fixed = Catalog::default();
 
         for package in packages {
             for (file, _) in package.files() {
                 if let Some(locale) = locale_of(file)
                     && let Some(json) = package.read(file, debug)
                 {
-                    translations.add(locale, false, &json, &package.path(file))?;
+                    fixed.add(locale, false, &json, &package.path(file))?;
                 }
             }
         }
 
-        let unreadable = |path: &Path, error| format!("`{}` can't be read: {error}", path.display());
-        let entries = match std::fs::read_dir(directory) {
-            Ok(entries) => entries,
-            Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
-                return Ok(translations);
-            }
-            Err(error) => return Err(unreadable(directory, error)),
-        };
-        for entry in entries {
-            let entry = entry.map_err(|error| unreadable(directory, error))?;
-            if let Some(locale) = entry.file_name().to_str().and_then(locale_of) {
-                let path = entry.path();
-                let json = std::fs::read(&path).map_err(|error| unreadable(&path, error))?;
-                translations.add(locale, true, &json, &path)?;
-            }
+        if !debug {
+            return Ok(Self {
+                fixed: fixed.with_files(directory)?,
+                reload: None,
+            });
         }
 
-        Ok(translations)
+        let snapshot = Snapshot {
+            fingerprint: Ok(fingerprint(directory)?),
+            catalog: fixed.clone().with_files(directory)?,
+        };
+
+        Ok(Self {
+            fixed: Arc::new(fixed),
+            reload: Some(Reload {
+                directory: directory.to_owned(),
+                current: Mutex::new(Arc::new(snapshot)),
+            }),
+        })
+    }
+
+    fn current(&self) -> Arc<Catalog> {
+        let Some(reload) = &self.reload else {
+            return self.fixed.clone();
+        };
+
+        let previous = reload.current.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let fingerprint = fingerprint(&reload.directory);
+        if fingerprint == previous.fingerprint {
+            return previous.catalog.clone();
+        }
+
+        let changed = match &fingerprint {
+            Ok(_) => (*self.fixed).clone().with_files(&reload.directory),
+            Err(error) => Err(error.clone()),
+        };
+        let catalog = changed.as_ref().unwrap_or(&previous.catalog).clone();
+        let snapshot = Arc::new(Snapshot {
+            fingerprint,
+            catalog: catalog.clone(),
+        });
+
+        let mut current = reload.current.lock().unwrap_or_else(PoisonError::into_inner);
+        if !Arc::ptr_eq(&current, &previous) {
+            return current.catalog.clone();
+        }
+        *current = snapshot;
+        drop(current);
+
+        if let Err(error) = changed {
+            let summary = telemetry::Summary::new("_OTHER", "translation reload failed");
+            telemetry::logging_text(error.clone(), summary, || {
+                tracing::warn!(%error, "Translations couldn't be reloaded");
+            });
+        }
+
+        catalog
+    }
+}
+
+fn fingerprint(directory: &Path) -> Result<Fingerprint, String> {
+    let mut files = Fingerprint::new();
+    visit_files(directory, |locale, path| {
+        let metadata = path.metadata().map_err(|error| unreadable(path, &error))?;
+        let modified = metadata.modified().map_err(|error| unreadable(path, &error))?;
+        files.insert(locale.to_owned(), (modified, metadata.len()));
+
+        Ok(())
+    })?;
+
+    Ok(files)
+}
+
+fn visit_files(directory: &Path, mut visit: impl FnMut(&str, &Path) -> Result<(), String>) -> Result<(), String> {
+    let entries = match std::fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => return Ok(()),
+        Err(error) => return Err(unreadable(directory, &error)),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|error| unreadable(directory, &error))?;
+        if let Some(locale) = entry.file_name().to_str().and_then(locale_of) {
+            visit(locale, &entry.path())?;
+        }
+    }
+
+    Ok(())
+}
+
+fn unreadable(path: &Path, error: &std::io::Error) -> String {
+    format!("`{}` can't be read: {error}", path.display())
+}
+
+impl Catalog {
+    fn with_files(mut self, directory: &Path) -> Result<Arc<Self>, String> {
+        visit_files(directory, |locale, path| {
+            let json = std::fs::read(path).map_err(|error| unreadable(path, &error))?;
+            self.add(locale, true, &json, path)
+        })?;
+
+        Ok(Arc::new(self))
     }
 
     fn add(&mut self, locale: &str, application: bool, json: &[u8], path: &Path) -> Result<(), String> {
@@ -391,10 +490,22 @@ impl Translations {
         Ok(())
     }
 
-    fn find(&self, locale: &str, text: &str) -> Option<(&Locale, &Line)> {
-        let locale = self.locales.get(locale)?;
+    /// Looks for a translation in the current locale, the [broader](broader) locales it belongs to, and
+    /// then the same for the fallback locale. Returns it with the locale it's from, whose plural rules
+    /// it follows.
+    fn find(&self, context: &Context, text: &str) -> Option<(&Locale, &Line)> {
+        if self.locales.is_empty() {
+            return None;
+        }
 
-        Some((locale, locale.lines.get(text)?))
+        let app = &context.config().app;
+        let locale = context.locale();
+        let locale = locale.as_deref().unwrap_or(&app.locale);
+
+        broader(locale).chain(broader(&app.fallback_locale)).find_map(|name| {
+            let locale = self.locales.get(&name)?;
+            Some((locale, locale.lines.get(text)?))
+        })
     }
 }
 

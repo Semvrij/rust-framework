@@ -296,7 +296,11 @@ async fn id_tokens_for_another_client_are_rejected() {
 
 #[tokio::test]
 async fn github_logins_read_the_profile_and_the_primary_email() {
-    let app = configure().create();
+    let app = configure()
+        .with_services(|app| {
+            app.instance(client::Client::new().before_sending(|request| request.header("x-tenant", "acme")));
+        })
+        .create();
     app.scope(async || {
         let http = client::fake()
             .with(
@@ -356,6 +360,9 @@ async fn github_logins_read_the_profile_and_the_primary_email() {
                 && request.has_header("authorization", "Bearer gho_token")
                 && request.has_header("user-agent", "Laravel")
         });
+        for request in http.sent() {
+            assert_eq!(request.header("x-tenant"), Some("acme"), "{}", request.url());
+        }
     })
     .await;
 }
@@ -393,6 +400,34 @@ async fn redirect_uris_replace_the_default_callback_url() {
         assert_eq!(query["redirect_uri"], "https://auth.example.com/github/done");
     })
     .await;
+}
+
+#[tokio::test]
+async fn a_login_can_change_the_callback_url_without_replacing_the_client() {
+    async fn connect() -> laravel::Result<Redirect> {
+        social::provider("gitlab")
+            .redirect_uri("/settings/connections/gitlab/callback")
+            .redirect()
+    }
+
+    async fn connected() -> laravel::Result<String> {
+        Ok(social::user("gitlab").await?.id)
+    }
+
+    let server = oauth_server::start("/oauth/userinfo", json!({ "sub": "1234" })).await;
+    let app = with_gitlab(&server)
+        .with_env("GITLAB_REDIRECT_URI", "/login/gitlab/callback")
+        .with_routing(|routing, _| {
+            routing.web(|route| {
+                route.get("/auth/gitlab/redirect", connect);
+                route.get("/settings/connections/gitlab/callback", connected);
+            });
+        })
+        .create();
+
+    let response = log_in_through(&app, "gitlab").await;
+    response.assert_ok();
+    assert_eq!(response.text(), "1234");
 }
 
 #[laravel::query]
@@ -743,6 +778,28 @@ async fn added_providers_log_in_through_the_real_oauth_flow() {
                 .to_string()
                 .starts_with("gitlab refused the token exchange with HTTP 400 and `invalid_grant`")
         });
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn token_responses_may_list_granted_scopes_as_an_array() {
+    let app = with_gitlab("https://gitlab.example.com").create();
+    app.scope(async || {
+        let _http = client::fake()
+            .with(
+                "gitlab.example.com/oauth/token",
+                json!({ "access_token": "access", "scope": ["user:read:email", "openid"] }),
+            )
+            .with("gitlab.example.com/oauth/userinfo", json!({ "sub": "1234" }))
+            .prevent_stray_requests();
+
+        let (started, query) = start(&app, Provider::new("gitlab")).await;
+        let callback = format!("state={}&code=a1b2", query["state"]);
+        finish(&app, Provider::new("gitlab"), &started, &callback)
+            .await
+            .assert_ok()
+            .assert_json_path("scopes", ["user:read:email", "openid"]);
     })
     .await;
 }

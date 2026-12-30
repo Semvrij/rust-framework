@@ -47,6 +47,12 @@ pub struct ErrorMonitoring {
     /// application's reporters run first either way; stopping means the error isn't also logged.
     /// Defaults to `true`.
     pub stop: bool,
+    /// Whether reports from requests include the input and the names, sizes, and types of the
+    /// uploaded files. Defaults to `false`.
+    pub capture_request_payload: bool,
+    /// The input fields that reports redact, at any depth. Defaults to `_token`, `password`,
+    /// `password_confirmation`, and `current_password`.
+    pub redact_request_payload_fields: Vec<String>,
     /// The request headers that reports redact. Defaults to `Authorization`, `Cookie`,
     /// `Proxy-Authorization`, `X-CSRF-TOKEN`, and `X-XSRF-TOKEN`.
     pub redact_headers: Vec<String>,
@@ -59,6 +65,10 @@ impl Default for ErrorMonitoring {
     fn default() -> Self {
         Self {
             stop: true,
+            capture_request_payload: false,
+            redact_request_payload_fields: ["_token", "password", "password_confirmation", "current_password"]
+                .map(str::to_owned)
+                .to_vec(),
             redact_headers: [
                 "Authorization",
                 "Cookie",
@@ -106,6 +116,7 @@ mod tests {
             Cloud::from_env(&env).error_monitoring,
             Some(ErrorMonitoring {
                 stop: false,
+                capture_request_payload: true,
                 ..ErrorMonitoring::default()
             })
         );

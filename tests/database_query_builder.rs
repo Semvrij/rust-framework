@@ -1602,7 +1602,8 @@ async fn rows_as_tuples() -> laravel::Result<()> {
 
 async fn json_paths() -> laravel::Result<()> {
     let users = || db::table("qb_users");
-    let options = json!({ "theme": "light", "size": 3, "enabled": true, "tags": ["a"] });
+    let tags = json!(["a", "b"]);
+    let options = json!({ "theme": "light", "size": 3, "enabled": true, "tags": tags });
     let id = users()
         .insert_get_id(
             values! { name: "Json", email: "json@example.com", options: &options },
@@ -1622,11 +1623,17 @@ async fn json_paths() -> laravel::Result<()> {
     assert_eq!(json_user.value::<String>("options->tags[0]").await?, Some("a".into()));
 
     let other = json!({ "theme": "dark" });
+    let reversed = json!(["b", "a"]);
     for (condition, matches) in [
         (col("options").eq(&options), 1),
         (col("options").ne(&options), 0),
         (col("options").is_in([&other, &options]), 1),
         (col("options").is_not_in([&other, &options]), 0),
+        (col("options->tags").eq(&tags), 1),
+        (col("options->tags").eq(&reversed), 0),
+        (col("options->tags").ne(&tags), 0),
+        (col("options->tags").is_in([&reversed, &tags]), 1),
+        (col("options->tags").is_not_in([&reversed, &tags]), 0),
     ] {
         assert_eq!(
             json_user.clone().filter(condition.clone()).count().await?,
@@ -2601,6 +2608,45 @@ async fn vectors_run_on_mariadb() -> laravel::Result<()> {
         Ok(())
     })
     .await
+}
+
+#[cfg(feature = "database-mysql")]
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_MARIADB_URL pointing to a disposable MariaDB 11.7 or later database"]
+async fn similar_to_uses_the_vector_index_on_mariadb() -> laravel::Result<()> {
+    let connection = connect(&std::env::var("LARAVEL_TEST_MARIADB_URL")?);
+    connection.schema().drop_if_exists("qb_embeddings").await?;
+    connection
+        .schema()
+        .create("qb_embeddings", |table| {
+            table.id();
+            table.vector("embedding", 3).index();
+        })
+        .await?;
+    connection
+        .table("qb_embeddings")
+        .insert([
+            values! { embedding: db::vector([1.0, 0.0, 0.0]) },
+            values! { embedding: db::vector([0.0, 1.0, 0.0]) },
+        ])
+        .await?;
+
+    let query = connection
+        .table("qb_embeddings")
+        .similar_to("embedding", [0.9, 0.1, 0.0], 0.5)
+        .limit(1)
+        .to_sql()?;
+    let mut explain = connection.query(AssertSqlSafe(format!("EXPLAIN {}", query.text())));
+    for binding in query.bindings() {
+        explain = explain.bind(binding.clone());
+    }
+    let plan = explain.select_one().await?.unwrap();
+    connection.schema().drop("qb_embeddings").await?;
+
+    let key: Option<String> = plan.try_get("key")?;
+    assert_eq!(key.as_deref(), Some("qb_embeddings_embedding_vectorindex"));
+
+    Ok(())
 }
 
 #[cfg(feature = "database-postgres")]

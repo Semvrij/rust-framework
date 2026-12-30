@@ -24,7 +24,7 @@
 //! the [`Markdown`] that's sent as it is. The [Slack guide] covers setting up a Slack app,
 //! receiving [`interactions`], posting to other workspaces, and testing.
 //!
-//! [Slack guide]: https://github.com/laravel/rust-framework/blob/0.x/docs/slack.md
+//! [Slack guide]: https://github.com/laravel/rust-framework/blob/0.x/docs/notifications.md#slack-notifications
 
 #[doc(hidden)]
 pub use laravel_notifications::slack::{__Handle, __Registration};

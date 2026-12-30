@@ -243,7 +243,17 @@ pub struct RequestState {
 #[derive(Default)]
 struct ColdRequestState {
     input: Mutex<Option<Arc<FormInput>>>,
+    reported_payload: Mutex<Option<Arc<MakePayload>>>,
     locals: Locals,
+}
+
+type MakePayload = dyn Fn() -> Option<RequestPayload> + Send + Sync;
+
+/// A request's body input as error reports describe it, already redacted.
+#[derive(Debug)]
+pub struct RequestPayload {
+    pub input: serde_json::Value,
+    pub files: serde_json::Value,
 }
 
 type FormMap = serde_json::Map<String, serde_json::Value>;
@@ -475,6 +485,31 @@ impl RequestState {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .replace(Arc::new(input));
+        drop(previous);
+    }
+
+    /// The request's payload for error reports, or `None` when nothing has read the body as input,
+    /// or Laravel Cloud doesn't capture payloads.
+    pub fn reported_payload(&self) -> Option<RequestPayload> {
+        let make = self
+            .cold
+            .get()?
+            .reported_payload
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()?;
+        make()
+    }
+
+    /// Register a lazy provider for the request's payload.
+    pub fn set_reported_payload(&self, payload: impl Fn() -> Option<RequestPayload> + Send + Sync + 'static) {
+        let previous = self
+            .cold
+            .get_or_init(Box::default)
+            .reported_payload
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .replace(Arc::new(payload));
         drop(previous);
     }
 

@@ -25,7 +25,7 @@
 //! `laravel::sms` target. The [SMS guide] covers configuration, phone numbers, and testing with
 //! [`fake`](fake()).
 //!
-//! [SMS guide]: https://github.com/laravel/rust-framework/blob/0.x/docs/sms.md
+//! [SMS guide]: https://github.com/laravel/rust-framework/blob/0.x/docs/notifications.md#sms-notifications
 
 pub(crate) use laravel_notifications::sms::*;
 #[doc(inline)]

@@ -4,7 +4,7 @@ use std::sync::{Arc, LazyLock};
 
 use indexmap::IndexMap;
 use serde::Serialize;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use super::upload::UploadedFile;
 use crate::error::Error;
@@ -549,8 +549,8 @@ const MAX_JSON_DEPTH: usize = 128;
 const JSON_OBJECT_OVERHEAD_BYTES: usize = 512;
 const JSON_ARRAY_OVERHEAD_BYTES: usize = 128;
 
-/// Limits for converting request input into a `serde_json::Map` for flashed `_old_input` or `Debug`
-/// output, capping both payload bytes and container/value allocations.
+/// Limits for converting request input into a `serde_json::Map` for flashed `_old_input`, `Debug`
+/// output, or an error report, capping both payload bytes and container/value allocations.
 pub(crate) const MAX_OLD_INPUT_BYTES: usize = 256 * 1024;
 pub(crate) const MAX_OLD_INPUT_UNITS: usize = 4_096;
 
@@ -1234,8 +1234,9 @@ pub(crate) fn to_json_map(object: &InputObject) -> Map<String, Value> {
 }
 
 /// Converts `object` to a `serde_json::Map` within a byte and node budget, skipping entries that
-/// would exceed the budget. Used for flashed `_old_input` and `Debug` formatting so large JSON
-/// payloads or deeply nested forms cannot allocate hundreds of megabytes of `BTreeMap` nodes.
+/// would exceed the budget. Used for flashed `_old_input`, `Debug` formatting, and error reports so
+/// large JSON payloads or deeply nested forms cannot allocate hundreds of megabytes of `BTreeMap`
+/// nodes.
 pub(crate) fn to_bounded_json_map(object: &InputObject, max_bytes: usize, max_units: usize) -> Map<String, Value> {
     struct Budget {
         bytes_left: usize,
@@ -1315,6 +1316,75 @@ pub(crate) fn to_bounded_json_map(object: &InputObject, max_bytes: usize, max_un
         return Map::new();
     }
     budget.convert_object(object)
+}
+
+/// Redacts every value in a field named in `fields`, at any depth, or at one of the `passwords` paths.
+pub(crate) fn redact(value: &mut InputValue, fields: &[String], passwords: &[Vec<String>]) {
+    fn walk(
+        value: &mut InputValue,
+        path: &mut Vec<String>,
+        hidden: bool,
+        fields: &[String],
+        passwords: &[Vec<String>],
+    ) {
+        let mut child = |item: &mut InputValue, key: String| {
+            let hidden = hidden || fields.contains(&key);
+            path.push(key);
+            walk(item, path, hidden || passwords.contains(path), fields, passwords);
+            path.pop();
+        };
+
+        let text = match &mut value.0 {
+            ValueRepr::Object(object) => {
+                for (key, item) in object.iter_mut() {
+                    child(item, key.clone());
+                }
+                return;
+            }
+            ValueRepr::Array(items) => {
+                for (index, item) in items.iter_mut().enumerate() {
+                    child(item, index.to_string());
+                }
+                return;
+            }
+            // The length of `true` or `false` would give the value away...
+            ValueRepr::Bool(_) => "1",
+            ValueRepr::Number(number) => number.as_str(),
+            ValueRepr::InlineString { len, bytes } => inline_utf8(bytes, *len),
+            ValueRepr::HeapString(text) => text,
+            ValueRepr::Null | ValueRepr::EmptyObject | ValueRepr::File(_) => return,
+        };
+        if hidden {
+            *value = InputValue::from_owned_string(laravel_core::errors::cloud::redact(text));
+        }
+    }
+
+    walk(value, &mut Vec::new(), false, fields, passwords);
+}
+
+/// Describes the uploaded files in `value` without their contents, nested as the form names them.
+/// Returns `None` when there are none.
+pub(crate) fn describe_files(value: &InputValue) -> Option<Value> {
+    match value.kind() {
+        InputKind::File(file) => Some(json!({
+            "originalName": file.client_name(),
+            // Only some formats are detected, which leaves out text such as CSV...
+            "mimeType": file.content_type().or_else(|| file.client_content_type()),
+            "size": file.size(),
+        })),
+        InputKind::Array(items) => {
+            let files: Vec<Value> = items.iter().filter_map(describe_files).collect();
+            (!files.is_empty()).then_some(Value::Array(files))
+        }
+        InputKind::Object(object) => {
+            let files: Map<String, Value> = object
+                .iter()
+                .filter_map(|(name, item)| Some((name.clone(), describe_files(item)?)))
+                .collect();
+            (!files.is_empty()).then_some(Value::Object(files))
+        }
+        _ => None,
+    }
 }
 
 fn push_array_item(items: &mut Box<[InputValue]>, item: InputValue) -> &mut InputValue {
@@ -1670,6 +1740,16 @@ impl Transforms {
         self.0.push(transform);
     }
 
+    /// These transforms without the application's own, which only `Object` holds.
+    pub(crate) fn built_in(&self) -> Self {
+        let built_in = self
+            .0
+            .iter()
+            .filter(|transform| matches!(transform, Transform::Strings(_)));
+
+        Self(built_in.cloned().collect())
+    }
+
     pub(crate) fn has_object_transforms(&self) -> bool {
         self.0.iter().any(|transform| matches!(transform, Transform::Object(_)))
     }
@@ -1939,8 +2019,6 @@ pub(crate) fn forget_segments<S: AsRef<str>>(input: &mut Map<String, Value>, seg
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-
     use super::*;
 
     #[test]
