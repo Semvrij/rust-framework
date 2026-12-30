@@ -38,7 +38,7 @@ mod attachment;
 mod body;
 mod error;
 mod fake;
-mod pending;
+pub(super) mod pending;
 mod request;
 mod response;
 mod retry;

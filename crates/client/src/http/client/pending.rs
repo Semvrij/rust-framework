@@ -39,6 +39,7 @@ use crate::clock::exact_duration;
 #[must_use = "a pending request does nothing unless it's awaited"]
 pub struct PendingRequest {
     pub(super) client: Option<Arc<Client>>,
+    pub(super) provider: bool,
     pub(super) configure_transport: Vec<ConfigureTransport>,
     pub(super) method: Method,
     pub(super) base_url: Option<String>,
@@ -55,6 +56,14 @@ pub struct PendingRequest {
     pub(super) ensure_successful: bool,
     pub(super) redact_url: bool,
     pub(super) invalid: Option<InvalidRequest>,
+}
+
+/// A template for requests that must send credentials only once, to the provider's own endpoint.
+pub fn provider_request() -> PendingRequest {
+    PendingRequest {
+        provider: true,
+        ..PendingRequest::new()
+    }
 }
 
 impl PendingRequest {

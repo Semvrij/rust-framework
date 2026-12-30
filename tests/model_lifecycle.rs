@@ -372,7 +372,33 @@ async fn each_write_dispatches_its_event_once_with_the_model() -> laravel::Resul
 
         update!(taylor { name: "Otwell" }).await?;
         update!(taylor { votes: taylor.votes }).await?;
-        assert_eq!(recorded.take(), Vec::<String>::new(), "nothing changed");
+        assert_eq!(
+            recorded.take(),
+            ["updated Otwell []", "updated Otwell []"],
+            "passing columns always writes, with empty changes when the stored values match"
+        );
+        recorded.updates.lock().unwrap().clear();
+
+        // Mutating a field before calling update! still writes and reports the stored old value.
+        taylor.name = "Mutated".into();
+        update!(taylor {
+            name: taylor.name.clone()
+        })
+        .await?;
+        assert_eq!(User::find_or_fail(taylor.id).await?.name, "Mutated");
+        let update = recorded.updates.lock().unwrap().remove(0);
+        assert_eq!(update.changes.old(User::name), "Otwell");
+        assert_eq!(update.changes.new(User::name), "Mutated");
+        recorded.take();
+
+        // An empty update (or all-missing Sometimes) runs no query, hook, or event.
+        taylor.update().await?;
+        assert_eq!(recorded.take(), Vec::<String>::new());
+
+        // Restore name for the rest of the test assertions.
+        update!(taylor { name: "Otwell" }).await?;
+        recorded.take();
+        recorded.updates.lock().unwrap().clear();
 
         taylor.increment(User::votes, 5).await?;
         assert_eq!(
@@ -692,9 +718,31 @@ async fn creating_and_updating_set_columns_that_the_write_stores() -> laravel::R
         update!(article { archived: true }).await?;
         assert_eq!(
             hooks(),
-            Vec::<String>::new(),
-            "an update that changes nothing runs no hook"
+            ["update []"],
+            "passing a column runs the hook even when the stored value already matches"
         );
+
+        // Mutating title on the struct before calling update! still triggers updating
+        // with `changes.has(Article::title)` from the stored row and recomputes slug.
+        article.title = "  Mutated Title ".into();
+        update!(article {
+            title: article.title.clone()
+        })
+        .await?;
+        assert_eq!(article.title, "Mutated Title");
+        assert_eq!(article.slug, "1-mutated-title");
+        let stored = Article::query().find_or_fail(article.id).await?;
+        assert_eq!(
+            (stored.title.as_str(), stored.slug.as_str()),
+            ("Mutated Title", "1-mutated-title")
+        );
+        assert_eq!(hooks(), [r#"update ["title"]"#]);
+
+        // Empty update runs no hook and dispatches no event.
+        recorded.take();
+        article.update().await?;
+        assert_eq!(hooks(), Vec::<String>::new());
+        assert_eq!(recorded.take(), Vec::<String>::new());
 
         Ok(())
     })
@@ -931,6 +979,73 @@ async fn local_scopes_combine_in_filters_and_relation_filters() -> laravel::Resu
                 .collect::<Vec<_>>(),
             ["Taylor"]
         );
+
+        Ok(())
+    })
+    .await
+}
+
+#[derive(Fill)]
+#[fills(User)]
+pub struct PatchUser {
+    pub name: Sometimes<String>,
+    pub email: Sometimes<String>,
+}
+
+#[tokio::test]
+async fn update_preserves_concurrent_writes_and_skips_all_missing_sometimes_fields() -> laravel::Result<()> {
+    let app = app();
+    let recorded = app.resolve::<Recorded>().await;
+
+    app.scope(async || {
+        create_tables().await?;
+        let mut taylor = create!(User { ..new_user("Taylor") }).await?;
+        recorded.take();
+        recorded.updates.lock().unwrap().clear();
+
+        // Another request updates votes concurrently in the database.
+        update!(User::query().filter(User::id.eq(taylor.id)) { votes += 42 }).await?;
+
+        // Updating name on the stale handle (with both hooks and Updated listeners active)
+        // must write only name + updated_at and leave the concurrent votes = 42 intact.
+        taylor.name = "Otwell".into();
+        update!(taylor {
+            name: taylor.name.clone()
+        })
+        .await?;
+        let stored = User::find_or_fail(taylor.id).await?;
+        assert_eq!(stored.name, "Otwell");
+        assert_eq!(stored.votes, 42);
+        let update = recorded.updates.lock().unwrap().remove(0);
+        assert!(update.changes.has(User::name));
+        assert!(!update.changes.has(User::votes));
+        assert_eq!(update.changes.old(User::name), "Taylor");
+        assert_eq!(update.changes.new(User::name), "Otwell");
+        recorded.take();
+
+        // All-missing Sometimes fields skip the query, hook, and event.
+        let empty = PatchUser {
+            name: Sometimes::Missing,
+            email: Sometimes::Missing,
+        };
+        update!(taylor { ..empty }).await?;
+        assert_eq!(recorded.take(), Vec::<String>::new());
+
+        // Mixed regular + present Sometimes + absent Sometimes drops the absent column.
+        let partial = PatchUser {
+            name: Sometimes::Present("Taylor Otwell".into()),
+            email: Sometimes::Missing,
+        };
+        update!(taylor {
+            kind: "admin",
+            ..partial
+        })
+        .await?;
+        let stored = User::find_or_fail(taylor.id).await?;
+        assert_eq!(stored.name, "Taylor Otwell");
+        assert_eq!(stored.kind, "admin");
+        assert_eq!(stored.email, "taylor@laravel.com");
+        assert_eq!(stored.votes, 42);
 
         Ok(())
     })

@@ -755,12 +755,12 @@ fn map_rusqlite_error(error: rusqlite::Error) -> DatabaseError {
             let extended = ffi_err.extended_code;
             let text = message.unwrap_or_else(|| ffi_err.to_string());
             DatabaseError::Database(ServerError {
+                kind: classify_sqlite(extended, &text),
                 message: text,
                 code: Some(extended.to_string()),
                 mysql_errno: None,
                 constraint: None,
                 routine: None,
-                kind: classify_sqlite(extended),
             })
         }
         other => DatabaseError::Database(ServerError {

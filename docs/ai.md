@@ -120,11 +120,10 @@ When the model calls `lookup_order`, Laravel validates the arguments, runs the f
 <a name="configuration"></a>
 ## Configuration
 
-AI support is an optional Cargo feature so applications that do not use it pay zero compile time. Enable `ai` on `laravel-rust` in your `Cargo.toml`:
+To use the AI SDK, enable Laravel's `ai` Cargo feature:
 
-```toml
-[dependencies]
-laravel-rust = { version = "1", features = ["ai"] }
+```shell
+cargo add laravel-rust --features ai
 ```
 
 Laravel reads provider settings from your `.env` file. Set `AI_PROVIDER` to choose the default text provider (`laravel-cloud`, `anthropic`, `openai`, `gemini`, `xai`, `ollama`, or a custom name you register in configuration). You may also choose separate default providers for embeddings (`AI_EMBEDDINGS_PROVIDER`), classification (`AI_CLASSIFICATION_PROVIDER`), image generation (`AI_IMAGES_PROVIDER`), audio generation (`AI_AUDIO_PROVIDER`), and transcription (`AI_TRANSCRIPTION_PROVIDER`):
@@ -237,13 +236,15 @@ Override the tier models with `GEMINI_CHEAPEST_MODEL` and `GEMINI_SMARTEST_MODEL
 <a name="elevenlabs"></a>
 ### ElevenLabs
 
-To generate speech or transcribe audio with ElevenLabs, set `ELEVENLABS_API_KEY` and point `AI_AUDIO_PROVIDER` or `AI_TRANSCRIPTION_PROVIDER` at `eleven`:
+To configure ElevenLabs for speech generation or transcription, set `ELEVENLABS_API_KEY` and point `AI_AUDIO_PROVIDER` or `AI_TRANSCRIPTION_PROVIDER` at `eleven`:
 
 ```ini
 AI_AUDIO_PROVIDER=eleven
 AI_TRANSCRIPTION_PROVIDER=eleven
 ELEVENLABS_API_KEY=your-api-key
 ```
+
+Laravel's default ElevenLabs voices require a paid plan. If you're on the free plan, pass the ID of a voice your account can use to `.voice(...)`.
 
 You may override the default models with `ELEVENLABS_AUDIO_MODEL` (defaults to `eleven_multilingual_v2`) and `ELEVENLABS_TRANSCRIPTION_MODEL` (defaults to `scribe_v2`), or set `ELEVENLABS_URL` to target a custom base URL. ElevenLabs supports audio generation and transcription only.
 
@@ -1456,6 +1457,9 @@ fn tools(&self) -> Tools<Self> {
 ```
 
 If the sub-agent defines a [structured output](#structured-output) type, Laravel serializes its output to JSON automatically before returning it to the parent agent.
+
+> [!NOTE]
+> Sub-agents can't use tools that require [human approval](#tool-approvals). If a sub-agent calls one, the tool doesn't run, and the parent agent is told that the sub-agent's call failed. Register tools that need approval on the parent agent instead.
 
 <a name="dynamic-and-provider-tools"></a>
 ### Dynamic and provider tools

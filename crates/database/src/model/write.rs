@@ -601,7 +601,7 @@ pub fn __refresh<M: Model>(
 ) -> impl Future<Output = Result<M>> + Send + use<M> {
     let query = relations(query_of(model).called_at(Location::caller()).use_write_connection());
     let connection = query.on.connection();
-    let fresh = query.find_or_fail(key_of(model));
+    let fresh = Box::pin(query.find_or_fail(key_of(model)));
     async move {
         let transaction = connection?.observe_transaction();
         let mut fresh = fresh.await?;

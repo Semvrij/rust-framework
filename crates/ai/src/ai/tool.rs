@@ -1147,8 +1147,8 @@ pub mod tools_helpers {
     #[cfg(feature = "database")]
     use super::SimilaritySearch;
     use super::{ProviderTool, Tool, ToolOutput};
-    use crate::Result;
     use crate::ai::agent::Agent;
+    use crate::{Error, Result};
 
     /// A provider-native web search tool.
     #[must_use]
@@ -1179,6 +1179,8 @@ pub mod tools_helpers {
     }
 
     /// Wrap another [`Agent`] as a callable tool.
+    ///
+    /// The sub-agent can't pause for approval. If one of its tools requires approval, the call fails.
     pub fn agent<Parent, Child, F>(name: impl Into<String>, description: impl Into<String>, build: F) -> Tool<Parent>
     where
         Parent: ?Sized,
@@ -1198,8 +1200,11 @@ pub mod tools_helpers {
             "additionalProperties": false
         });
 
-        Tool::dynamic(name, description, schema, move |_ctx, input| {
+        let name = name.into();
+
+        Tool::dynamic(name.clone(), description, schema, move |_ctx, input| {
             let child = build();
+            let name = name.clone();
             async move {
                 let prompt = input
                     .get("prompt")
@@ -1207,6 +1212,12 @@ pub mod tools_helpers {
                     .unwrap_or_default()
                     .to_owned();
                 let response = child.prompt(prompt).await?;
+                if let Some(approval) = response.pending_approvals.first() {
+                    return Err(Error::msg(format!(
+                        "the `{name}` sub-agent can't pause for approval of `{}`; register that tool on the parent agent",
+                        approval.tool
+                    )));
+                }
                 let value = serde_json::to_value(&response.output)?;
                 Ok(match value {
                     serde_json::Value::String(text) => ToolOutput::Text(text),

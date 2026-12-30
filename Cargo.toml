@@ -401,7 +401,7 @@ tracing-opentelemetry = { version = "0.34", default-features = false }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 ulid = { version = "3", default-features = false, features = ["std", "serde"] }
 url = "2"
-uuid = { version = "1", default-features = false, features = ["std", "serde"] }
+uuid = { version = "1.26.1", default-features = false, features = ["std", "serde", "v4", "v7"] }
 webpki-roots = "1"
 zeroize = { version = "1.9", default-features = false, features = ["alloc"] }
 

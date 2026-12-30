@@ -5,9 +5,10 @@ use std::future::Future;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use futures_util::future::BoxFuture;
+use laravel_client::http::provider_request;
 use serde_json::Value;
 
-use super::{CLIENT, Email, Error, Provider, TokenResponse, providers};
+use super::{Email, Error, Provider, TokenResponse, providers};
 use crate::config::Config;
 
 /// How users log in with one provider: where to send them, where to exchange the callback's
@@ -275,7 +276,7 @@ impl Tokens<'_> {
     /// Fails with [`Error::Provider`] when the endpoint can't be reached, refuses the access
     /// token, or doesn't return a JSON object.
     pub async fn user_info(&self, url: impl Into<String>) -> Result<Profile, Error> {
-        let claims: Value = CLIENT
+        let claims: Value = provider_request()
             .get(url)
             .token(self.access_token())
             .accept_json()
