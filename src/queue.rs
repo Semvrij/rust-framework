@@ -78,7 +78,8 @@
 //! When a worker is killed, its jobs stay reserved until their reservations lapse, about a minute
 //! later. The interrupted run counts as an attempt and as an error toward `max_errors`.
 //!
-//! `queue:restart` and `queue:pause` reach workers through the default cache store. With the
+//! `queue:restart` and `queue:pause` reach workers through the application's default cache store
+//! unless you choose another with [`Drivers::use_cache`]. With the
 //! `memory` store, `queue:restart` warns that other processes won't see the restart. With the
 //! `discard` store, `queue:restart` fails. An idle worker sees a restart after its current sleep
 //! or long poll, and a worker that started after the restart ignores it. While a worker can't

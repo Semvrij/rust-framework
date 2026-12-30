@@ -90,7 +90,7 @@ impl Worker {
                 number: job.attempts(),
             },
             timeout: options.timeout.map_or(DEFAULT_TIMEOUT, Duration::from),
-            errors: options.max_errors.map(|max| Errors::new(payload.id, max)),
+            errors: options.max_errors.and_then(|max| Errors::new(payload.id, max)),
             options,
             payload,
         };
@@ -479,22 +479,27 @@ fn expires_within(payload: &Payload, options: &JobOptions, delay: Duration) -> b
 }
 
 struct Errors {
+    store: crate::cache::Repository,
     max: u32,
     count: String,
     running: String,
 }
 
 impl Errors {
-    fn new(id: JobId, max: u32) -> Self {
-        Self {
+    fn new(id: JobId, max: u32) -> Option<Self> {
+        let store = super::cache_store().inspect_err(cache_failed).ok()?;
+
+        Some(Self {
+            store,
             max,
             count: format!("laravel:job-errors:{id}"),
             running: format!("laravel:job-running:{id}"),
-        }
+        })
     }
 
     async fn started(&self) -> bool {
-        crate::cache::add(&self.running, true, ERRORS_TTL)
+        self.store
+            .add(&self.running, true, ERRORS_TTL)
             .await
             .unwrap_or_else(|error| {
                 cache_failed(&error);
@@ -503,13 +508,13 @@ impl Errors {
     }
 
     async fn finished(&self) {
-        if let Err(error) = crate::cache::forget(&self.running).await {
+        if let Err(error) = self.store.forget(&self.running).await {
             cache_failed(&error);
         }
     }
 
     async fn exceeded(&self) -> bool {
-        match crate::cache::increment_or_add(&self.count, 1, ERRORS_TTL).await {
+        match self.store.increment_or_add(&self.count, 1, ERRORS_TTL).await {
             Ok(count) => count >= i64::from(self.max),
             Err(error) => {
                 cache_failed(&error);
@@ -520,7 +525,7 @@ impl Errors {
 
     async fn forget(&self) {
         for key in [&self.count, &self.running] {
-            if let Err(error) = crate::cache::forget(key).await {
+            if let Err(error) = self.store.forget(key).await {
                 cache_failed(&error);
             }
         }

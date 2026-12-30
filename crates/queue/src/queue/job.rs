@@ -56,7 +56,7 @@ pub trait Job: Queueable {
     /// the job sets `debounce_for`. Defaults to an empty ID, so every dispatch of the job shares
     /// one ID.
     ///
-    /// The queue records each ID's latest dispatch in the default cache store. Dispatching fails
+    /// The queue records each ID's latest dispatch in its cache store. Dispatching fails
     /// when the cache can't be written, and the job runs when the worker can't read the cache. A
     /// job may therefore run more often than it should, but it's never lost. Before each run,
     /// including retries and runs after a release, and before the job's middleware, the queue
@@ -106,7 +106,7 @@ pub struct JobOptions {
     /// How many of the job's runs may fail before it fails for good, or `None` for no limit
     /// other than `tries`.
     ///
-    /// A run that stops its worker counts as a failed run. The worker counts errors in the default
+    /// A run that stops its worker counts as a failed run. The worker counts errors in the queue's
     /// cache store for a day. When the worker can't reach the cache, it doesn't count the error.
     pub max_errors: Option<u32>,
     /// How long to wait before each retry, in order. The last delay repeats once the list runs out.

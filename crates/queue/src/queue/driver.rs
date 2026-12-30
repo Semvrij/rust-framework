@@ -420,15 +420,7 @@ impl<J: ReservedJob> ErasedJob for J {
 pub(crate) type Factory =
     Arc<dyn Fn(Container, ConnectionDefinition) -> BoxFuture<'static, Result<Arc<dyn ErasedDriver>>> + Send + Sync>;
 
-pub struct Factories(pub(super) HashMap<String, Factory>);
-
-impl fmt::Debug for Factories {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.debug_struct("Factories").finish_non_exhaustive()
-    }
-}
-
-/// Queue driver factories, configured before the application boots.
+/// Queue drivers and cache store, configured before the application boots.
 ///
 /// A connection configured with [`ConnectionConfig::custom`] names its driver. The driver's
 /// factory creates the connection's driver the first time a job is pushed to the connection or a
@@ -474,18 +466,37 @@ impl fmt::Debug for Factories {
 /// [`ConnectionDefinition::settings`].
 #[derive(Default)]
 pub struct Drivers {
-    factories: HashMap<String, Factory>,
+    pub(super) factories: HashMap<String, Factory>,
+    pub(super) cache_store: Option<String>,
 }
 
 impl fmt::Debug for Drivers {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut names: Vec<_> = self.factories.keys().collect();
         names.sort();
-        f.debug_struct("Drivers").field("drivers", &names).finish()
+        f.debug_struct("Drivers")
+            .field("drivers", &names)
+            .field("cache_store", &self.cache_store)
+            .finish()
     }
 }
 
 impl Drivers {
+    /// Choose the cache store for worker signals, job error counts, unique locks, and debounce state.
+    ///
+    /// Dispatchers and workers must share the same store. Laravel uses the application's default
+    /// cache store unless you choose another. An unknown store prevents the application from starting.
+    ///
+    /// ```
+    /// laravel::Application::configure().with_services(|app| {
+    ///     app.queue().use_cache("redis");
+    /// });
+    /// ```
+    pub fn use_cache(&mut self, store: impl Into<String>) -> &mut Self {
+        self.cache_store = Some(store.into());
+        self
+    }
+
     /// Register a driver factory under a case-insensitive name, and return `self` for more
     /// registrations.
     ///
@@ -513,17 +524,23 @@ impl Drivers {
 }
 
 /// Framework-only helpers on [`Drivers`].
-pub trait DriversInternals {
-    /// Validates configured custom queue drivers and returns their factories.
+pub trait DriversInternals: Sized {
+    /// Validate the configured queue drivers and cache store.
     ///
     /// # Errors
     ///
-    /// Fails when a configured custom queue driver isn't registered.
-    fn register(self, app: &Bindings) -> Result<Factories, String>;
+    /// Fails when a custom driver isn't registered or the queue's cache store isn't defined.
+    fn register(self, app: &Bindings) -> Result<Self, String>;
 }
 
 impl DriversInternals for Drivers {
-    fn register(self, app: &Bindings) -> Result<Factories, String> {
+    fn register(self, app: &Bindings) -> Result<Self, String> {
+        if let Some(name) = &self.cache_store
+            && !app.config().cache.stores.contains_key(name)
+        {
+            return Err(format!("queue cache store `{name}` isn't defined"));
+        }
+
         for (name, connection) in &app.config().queue.connections {
             if let ConnectionConfig::Custom(connection) = connection
                 && !self.factories.contains_key(&connection.driver.to_ascii_lowercase())
@@ -535,7 +552,7 @@ impl DriversInternals for Drivers {
             }
         }
 
-        Ok(Factories(self.factories))
+        Ok(self)
     }
 }
 

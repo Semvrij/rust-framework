@@ -7,7 +7,7 @@ use crate::cache::Repository;
 use crate::config::cache::StoreConfig;
 use crate::console::{Commands, Console, clap};
 use crate::container::Inject;
-use crate::queue::{QueueManager, QueueManagerInternals as _};
+use crate::queue::{QueueManager, QueueManagerInternals as _, cache_store};
 use crate::{Error, Result};
 
 pub(super) fn register(commands: &mut Commands) {
@@ -136,23 +136,22 @@ impl fmt::Display for Paused {
 }
 
 fn shared_store(console: &mut Console) -> Result<Repository> {
-    let cache = &crate::config().cache;
-    match cache.stores.get(&cache.default) {
+    let store = cache_store()?;
+    let name = store.name();
+    match crate::config().cache.stores.get(name) {
         Some(StoreConfig::Discard) => {
             return Err(crate::error::fail(format!(
-                "the default cache store `{}` keeps nothing, so no worker would see this; set `CACHE_STORE` \
-                     to a shared store, such as `database` or `redis`",
-                cache.default
+                "the cache store `{name}` keeps nothing, so no worker would see this; call `use_cache` \
+                 with a shared store, such as `database` or `redis`"
             )));
         }
         Some(StoreConfig::Memory) => console.warn(format!(
-            "Cache store `{}` only reaches this process. Set `CACHE_STORE` to a shared store, such as `database`.",
-            cache.default
+            "Cache store `{name}` only reaches this process. Call `use_cache` with a shared store, such as `database`."
         )),
         _ => {}
     }
 
-    crate::cache::manager().default_store()
+    Ok(store)
 }
 
 pub(super) struct Signals {
@@ -173,10 +172,12 @@ impl Signals {
             .into_iter()
             .chain(queues.iter().map(|queue| paused_key(connection, queue)))
             .collect();
-        let started_with = crate::cache::get::<Value>(RESTART).await.unwrap_or_else(|error| {
-            unreadable(&error);
-            None
-        });
+        let started_with = async { cache_store()?.get::<Value>(RESTART).await }
+            .await
+            .unwrap_or_else(|error| {
+                unreadable(&error);
+                None
+            });
 
         Self {
             queues: queues.to_vec(),
@@ -187,7 +188,7 @@ impl Signals {
     }
 
     pub(super) async fn check(&mut self, console: &mut Console) -> Next {
-        match crate::cache::many::<Value>(&self.keys).await {
+        match async { cache_store()?.many::<Value>(&self.keys).await }.await {
             Ok(values) => {
                 let mut values = values.into_iter();
                 if values.next().flatten() != self.started_with {
