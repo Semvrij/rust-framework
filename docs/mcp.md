@@ -11,6 +11,7 @@
     - [Progress](#progress)
     - [Conditional tools](#conditional-tools)
     - [Dynamic tools](#dynamic-tools)
+    - [Tool middleware](#tool-middleware)
 - [Prompts](#prompts)
 - [Resources](#resources)
 - [Completion](#completion)
@@ -70,6 +71,7 @@ The server function's doc comment is the server's instructions. The name default
 | `name`, `title`, `version`, `instructions` | What clients see about the server |
 | `tool(f)`, `prompt(f)`, `resource(f)` | Add a primitive from another module, or one built at runtime |
 | `without(f)` | Remove a primitive that discovery found |
+| `tool_middleware(f)` | Run code around [every tool call](#tool-middleware) |
 | `per_page(15)` | Page size of the list methods |
 | `cache("tools/list", 30.seconds(), CacheScope::Private)` | How long clients may [cache a result](#caching) |
 | `icon(Icon::new("mcp/server.png"))` | An icon |
@@ -306,7 +308,7 @@ pub async fn import(files: Vec<String>, progress: Progress) -> laravel::Result<S
 
 When the client cancels, the tool stops at its next `.await`. Over HTTP, a client cancels by closing the connection.
 
-Each call runs in its own task, so a transaction that middleware opens doesn't cover it. Start [transactions](database.md#transactions) inside the tool.
+Each call runs in its own task, so a transaction that the route's middleware opens doesn't cover it. Start [transactions](database.md#transactions) inside the tool, or in [tool middleware](#tool-middleware).
 
 <a name="conditional-tools"></a>
 ### Conditional tools
@@ -346,6 +348,63 @@ async fn saved_reports(Authenticated(user): Authenticated<User>) -> laravel::Res
 ```
 
 `Prompt::new`, `Resource::new`, `prompts_from`, and `resources_from` work the same way.
+
+<a name="tool-middleware"></a>
+### Tool middleware
+
+Middleware on the route sees the HTTP request, but not which tool runs or what it returns. To run code around every tool call, such as an audit log, a rate limit, or a timer, add tool middleware in the server function. It covers all of the server's tools, including dynamic tools and those you write later.
+
+Tool middleware is an async function. Its arguments are extractors, then `mcp::Next`. This one saves each change together with its audit entry, or saves neither:
+
+```rust
+use laravel::db;
+use laravel::mcp::{self, Server, ToolCall, ToolResult};
+
+#[mcp::server]
+pub fn server(server: &mut Server) {
+    server.tool_middleware(audit);
+}
+
+async fn audit(
+    call: ToolCall,
+    Authenticated(user): Authenticated<User>,
+    next: mcp::Next,
+) -> laravel::Result<ToolResult> {
+    if call.read_only() {
+        return next.run().await;
+    }
+
+    db::transaction(async |_| {
+        let result = next.run().await?.ensure_successful()?;
+        AuditEntry::record(&user, call.name(), call.arguments()).await?;
+
+        Ok(result)
+    })
+    .await
+}
+```
+
+`next.run()` returns the tool's error before it becomes an `isError` result, so `?` rolls the transaction back. A tool that returns `mcp::Response::error(..)` hasn't failed with an `Err`, so call `ensure_successful()` to roll that back too. The client still gets the tool's own message. To check without returning early, call `result.failed()`.
+
+| `ToolCall` | Returns |
+| --- | --- |
+| `name()` | The tool's name, such as `import` |
+| `arguments()` | The arguments as the client sent them, before validation |
+| `read_only()` | Whether the tool is marked `read_only` |
+
+Return an error without calling `next` to refuse a call. This middleware [limits](rate-limiting.md#limiting-your-own-code) how often one tool runs:
+
+```rust
+async fn throttle(call: ToolCall, next: mcp::Next) -> laravel::Result<ToolResult> {
+    if call.name() == "import" {
+        rate_limit::attempt("import", Limit::per_minute(5)).await??;
+    }
+
+    next.run().await
+}
+```
+
+Middleware runs in the order you add it, and the first one wraps the rest. It runs after the tool's `when`, and not when tools are listed or for prompts and resources. An extractor that fails, such as `Authenticated<User>` for a guest, refuses the call. Code after `next.run()` also runs when the tool panics, but not when the client cancels.
 
 <a name="prompts"></a>
 ## Prompts

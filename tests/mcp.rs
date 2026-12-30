@@ -248,6 +248,115 @@ mod faulty {
     }
 }
 
+/// A server whose middleware refuses, counts, and names its tool calls.
+mod guarded {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use laravel::container::Inject;
+    use laravel::mcp::{self, Server, Tool, ToolCall, ToolResult};
+    use laravel::rate_limit::{self, Limit};
+    use serde_json::Value;
+
+    #[derive(Default)]
+    pub struct Log(pub Mutex<Vec<String>>);
+
+    impl Log {
+        fn push(&self, line: String) {
+            self.0.lock().unwrap().push(line);
+        }
+    }
+
+    pub static STARTED: AtomicBool = AtomicBool::new(false);
+
+    #[mcp::server]
+    pub fn server(server: &mut Server) {
+        server
+            .tool_middleware(logged)
+            .tool_middleware(throttled)
+            .tools_from(provided);
+    }
+
+    async fn logged(call: ToolCall, log: Inject<Log>, next: mcp::Next) -> laravel::Result<ToolResult> {
+        let kind = if call.read_only() { "reads" } else { "writes" };
+        log.push(format!("{} {kind} {}", call.name(), call.arguments()));
+        let result = next.run().await;
+        log.push(match &result {
+            Ok(result) if result.failed() => "failed".to_owned(),
+            Ok(_) => "done".to_owned(),
+            Err(error) => error.status().to_string(),
+        });
+
+        result
+    }
+
+    async fn throttled(log: Inject<Log>, call: ToolCall, next: mcp::Next) -> laravel::Result<ToolResult> {
+        log.push("throttled".to_owned());
+        if call.name() == "limited" {
+            rate_limit::attempt("limited", Limit::per_hour(1)).await??;
+        }
+
+        next.run().await
+    }
+
+    async fn provided() -> Vec<Tool> {
+        vec![Tool::new("limited").handle(|_: Value| {
+            let first = !STARTED.swap(true, Ordering::SeqCst);
+            async move { if first { "First." } else { "Again." } }
+        })]
+    }
+
+    #[mcp::tool(read_only)]
+    pub async fn look_up(id: u8) -> mcp::Response {
+        mcp::Response::error(format!("There is no {id}."))
+    }
+
+    #[mcp::tool]
+    pub async fn panics() -> String {
+        panic!("a bug")
+    }
+}
+
+#[cfg(feature = "database-sqlite")]
+mod ledger {
+    use laravel::db;
+    use laravel::mcp::{self, Server, ToolCall, ToolResult};
+
+    #[mcp::server]
+    pub fn server(server: &mut Server) {
+        server.tool_middleware(audited);
+    }
+
+    async fn audited(call: ToolCall, next: mcp::Next) -> laravel::Result<ToolResult> {
+        db::transaction(async |_| {
+            let result = next.run().await?.ensure_successful()?;
+            let (tool, entry) = (call.name(), call.arguments()["entry"].as_str());
+            db::query!("INSERT INTO audits (tool, entry) VALUES ({tool}, {entry})")
+                .insert()
+                .await?;
+
+            Ok(result)
+        })
+        .await
+    }
+
+    #[mcp::tool]
+    pub async fn record(entry: Option<String>, then: Option<String>) -> laravel::Result<Vec<mcp::Response>> {
+        db::query!("INSERT INTO entries (entry) VALUES ({entry})")
+            .insert()
+            .await?;
+        match then.as_deref() {
+            Some("refuse") => Ok(vec![
+                mcp::Response::text("The month is closed."),
+                mcp::Response::error("Reopen it first."),
+            ]),
+            Some("fail") => Err(laravel::abort_with(422, "The entry doesn't balance.")),
+            Some("panic") => panic!("a bug"),
+            _ => Ok(vec![mcp::Response::text("Recorded.")]),
+        }
+    }
+}
+
 #[cfg(feature = "database-sqlite")]
 mod blog {
     use laravel::auth::{Auth, Authenticatable, Authenticated, RememberToken};
@@ -348,6 +457,7 @@ fn create() -> Application {
     builder
         .with_services(|app| {
             app.instance(weather::Station("Oslo Blindern"));
+            app.instance(guarded::Log::default());
             let mut servers = laravel::mcp::Servers::new(app);
             servers.web("/mcp/weather", weather::server);
             servers.local("weather", weather::server);
@@ -693,6 +803,80 @@ async fn a_server_with_mistakes_does_not_start(app: Application) {
     ] {
         assert!(refused.contains(problem), "{refused}");
     }
+}
+
+#[laravel::test(app = create)]
+async fn middleware_runs_around_every_tool_call(app: Application) {
+    let server = app.mcp(guarded::server);
+    let log = app.resolve::<guarded::Log>().await;
+    let log = || std::mem::take(&mut *log.0.lock().unwrap());
+
+    server.tools().await.assert_listed("limited");
+    assert_eq!(log(), Vec::<String>::new());
+
+    server
+        .tool(guarded::look_up, json!({ "id": 7 }))
+        .await
+        .assert_see("There is no 7.");
+    assert_eq!(log(), [r#"look-up reads {"id":7}"#, "throttled", "failed"]);
+
+    server.tool(guarded::look_up, json!({})).await.assert_has_errors(["id"]);
+    assert_eq!(log(), ["look-up reads {}", "throttled", "422 Unprocessable Entity"]);
+
+    server.tool(guarded::panics, json!({})).await.assert_error_code(-32603);
+    assert_eq!(log(), ["panics writes {}", "throttled", "500 Internal Server Error"]);
+
+    server.tool_named("limited", json!({})).await.assert_see("First.");
+    guarded::STARTED.store(false, std::sync::atomic::Ordering::SeqCst);
+    server
+        .tool_named("limited", json!({}))
+        .await
+        .assert_see("Too Many Attempts.");
+    assert!(!guarded::STARTED.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(log()[3..], ["limited writes {}", "throttled", "429 Too Many Requests"]);
+}
+
+#[cfg(feature = "database-sqlite")]
+#[laravel::test(app = create)]
+async fn a_tool_commits_only_with_its_audit_entry(app: Application) -> laravel::Result<()> {
+    use laravel::db;
+
+    db::query!("CREATE TABLE entries (entry TEXT)").statement().await?;
+    db::query!("CREATE TABLE audits (tool TEXT, entry TEXT NOT NULL)")
+        .statement()
+        .await?;
+    let server = app.mcp(ledger::server);
+
+    server
+        .tool(ledger::record, json!({ "entry": "rent" }))
+        .await
+        .assert_ok()
+        .assert_see("Recorded.");
+    server
+        .tool(ledger::record, json!({ "entry": "food", "then": "refuse" }))
+        .await
+        .assert_see("The month is closed.")
+        .assert_see("Reopen it first.");
+    server
+        .tool(ledger::record, json!({ "entry": "fuel", "then": "fail" }))
+        .await
+        .assert_see("The entry doesn't balance.");
+    server
+        .tool(ledger::record, json!({ "entry": "gifts", "then": "panic" }))
+        .await
+        .assert_error_code(-32603);
+    // The audit entry can't be written without a name...
+    let unnamed = server.tool(ledger::record, json!({})).await;
+    assert_eq!(unnamed.result().unwrap()["isError"], true);
+
+    let entries: Option<String> = db::query!("SELECT group_concat(entry) FROM entries").scalar().await?;
+    let audits: Option<String> = db::query!("SELECT group_concat(tool || ' ' || entry) FROM audits")
+        .scalar()
+        .await?;
+    assert_eq!(entries.as_deref(), Some("rent"));
+    assert_eq!(audits.as_deref(), Some("record rent"));
+
+    Ok(())
 }
 
 #[cfg(feature = "database-sqlite")]
