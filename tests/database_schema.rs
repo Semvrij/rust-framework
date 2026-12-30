@@ -1337,6 +1337,57 @@ async fn sqlite_can_truncate_related_tables_with_foreign_key_checks_off() -> lar
     Ok(())
 }
 
+/// MySQL commits the open transaction when it truncates a table, which removes the savepoints.
+#[cfg(feature = "database-mysql")]
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_MYSQL_URL pointing to a disposable MySQL or MariaDB database"]
+async fn mysql_can_truncate_related_tables_inside_a_transaction() -> laravel::Result<()> {
+    let url = crate::support::mysql_or_mariadb_url().await?;
+    let config = crate::support::fresh_database(&url, "laravel_schema_truncate").await?;
+    let db = DatabaseManager::new(&Database::default(), "/tmp").connect(config)?;
+    db.schema()
+        .create("users", |table| {
+            table.id();
+        })
+        .await?;
+    db.schema()
+        .create("posts", |table| {
+            table.id();
+            table.foreign_id("user_id").constrained();
+        })
+        .await?;
+    db.table("users").insert(values! { id: 41 }).await?;
+    db.table("posts").insert(values! { id: 17, user_id: 41 }).await?;
+
+    db.transaction(async |_| {
+        db.schema()
+            .without_foreign_key_constraints(async |_| {
+                db.table("users").truncate().await?;
+                db.table("posts").truncate().await
+            })
+            .await?;
+        db.transaction(async |_| db.table("users").insert(values! { id: 1 }).await)
+            .await?;
+        let checks = db.query("SELECT @@foreign_key_checks").scalar::<i64>().await?;
+        assert_eq!(checks, Some(1), "foreign key checks are on again");
+
+        let failed = db
+            .transaction(async |_| {
+                db.table("posts").truncate().await?;
+                Err::<(), _>(laravel::Error::msg("the import failed"))
+            })
+            .await;
+        assert_eq!(failed.unwrap_err().to_string(), "the import failed");
+        Ok(())
+    })
+    .await?;
+
+    assert_eq!(db.table("users").count().await?, 1);
+    assert_eq!(db.table("posts").count().await?, 0);
+    db.close().await;
+    Ok(())
+}
+
 /// A virtual table is one table to an application. SQLite keeps its data in shadow tables.
 #[tokio::test]
 async fn sqlite_lists_a_virtual_table_without_its_shadow_tables() -> laravel::Result<()> {
